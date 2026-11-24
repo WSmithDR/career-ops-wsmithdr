@@ -102,6 +102,17 @@ test('entryText builds an agent-inbox confirm question naming deck and card', ()
   assert.match(line, /añadir a cv\.md/, line);
 });
 
+test('entryText keeps an entry on one line when card HTML contains newlines', () => {
+  const line = entryText({
+    date: '2026-11-22 09:15',
+    deck: 'Anki Escuela',
+    cardId: 43,
+    fields: { Front: '<div>línea uno</div>\n<div>línea dos</div>', Back: 'respuesta\npartida' },
+  });
+  assert.equal(line.split('\n').length, 1, 'a multi-line card must not split the inbox entry');
+  assert.ok(line.includes('línea uno') && line.includes('línea dos') && line.includes('respuesta partida'), line);
+});
+
 test('runFeed appends one entry per new card and dedupes on the next run', async () => {
   const root = mkdtempSync(join(tmpdir(), 'co-anki-feed-'));
   const cards = [
@@ -205,6 +216,7 @@ test('llm feed classifies consolidated cards once, caches expiry and offers only
     assert.equal(first.offered, 1, 'only the relevant card is offered');
     assert.ok(first.entries[0].includes('RAG'));
     assert.ok(first.entries[0].includes('conocimiento consolidado'));
+    assert.ok(first.entries[0].includes('baraja "Anki Escuela"'), 'the LLM path names the deck, never "undefined"');
     const cachePath = join(root, 'data/anki-relevance.json');
     const cache = JSON.parse(readFileSync(cachePath, 'utf8'));
     assert.equal(cache.entries['11'].relevant, true);

@@ -186,7 +186,10 @@ export function newCards(decks, seen) {
 
 /** Build the agent-inbox confirm question for one card. */
 export function entryText({ date, deck, cardId, fields, consolidated = false }) {
-  const text = Object.values(fields ?? {}).map((v) => String(v).trim()).filter(Boolean).join(' | ');
+  const text = Object.values(fields ?? {})
+    .map((v) => String(v).replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(' | ');
   return `- [ ] ${date} — ANKI (fuente del perfil):${text ? ` "${text}"` : ''}${consolidated ? ' · conocimiento consolidado (due>0)' : ''} — baraja "${deck}" (#${cardId}). ¿Incorporarla al perfil? Opciones: añadir a cv.md / añadir a modes/_profile.md / añadir a article-digest.md / sin cambios.`;
 }
 
@@ -302,7 +305,7 @@ export async function runFeed(opts = {}) {
       .filter((c) => !previouslySeen.has(c.cardId) && cache.entries[String(c.cardId)]?.relevant === true)
     : fresh;
   const selected = llm && opts.limit === undefined ? relevantCards : relevantCards.slice(0, limit);
-  const entries = selected.map((c) => entryText({ ...c, date: when }));
+  const entries = selected.map((c) => entryText({ date: when, deck: c.deckName ?? c.deck, cardId: c.cardId, fields: c.fields, consolidated: c.consolidated }));
   if (selected.length > 0 && !opts.print) {
     appendInbox(inboxPath, entries);
     const handled = llm

@@ -638,3 +638,36 @@ Dos worktrees más (`wt/tg-callbacks`, `wt/notifiers`), integrados y verificados
 
 
 
+
+## Estado de la sesión 18 (2026-11-24)
+
+### Bugs corregidos en el flujo Anki → inbox
+
+- **Baraja `"undefined"`**: la ruta `--llm` pasaba a `entryText()` tarjetas con `deckName`, pero la función lee `deck`. Las 490 entradas del inbox mostraban `baraja "undefined"`. Fix en `anki-profile-feed.mjs` + test de regresión (la entrada LLM debe nombrar la baraja).
+- **Entradas multi-línea**: el HTML de las tarjetas traía `\n`, así que 44 entradas ANKI quedaron partidas en varias líneas físicas y ni `anki-profile-apply.mjs` ni `scripts/notify-anki.mjs` las veían (sus regex son por línea). Fix: `entryText()` colapsa whitespace a una sola línea; reparadas las 44 entradas existentes (backup en `data/agent-inbox.md.bak-2026-11-24-multiline`). Ahora el dry-run ve **490/490 propuestas**.
+- **Backfill de barajas**: 490 entradas con `"undefined"` resueltas contra AnkiConnect v1 (`cards.getMany` → `deck.name`): 446 + 44. Backup en `data/agent-inbox.md.bak-2026-11-24-decks`.
+- **Parseo del wrapper**: `automation/career-anki` hacía `JSON.parse` de todo el stdout del feed, pero la rotación OpenRouter escribe logs `[model] …` antes del JSON final → `status=unknown` y `llmError` invisible. Fix: parsea desde el último objeto top-level y loguea `classifier-error`. `bash -n` OK.
+
+### Pasada LLM — avanzó y se bloqueó por cuota free
+
+- Reanudada con `automation/run-job anki automation/career-anki`: 290 tarjetas más clasificadas (**1536/5588** en caché; 490 relevantes, sin cambios) antes de que la rotación agotara la cuota.
+- **Bloqueo actual**: OpenRouter `free-models-per-day` — la cuenta nunca compró créditos; sin $10 comprados el límite es ~50 requests free/día (los modelos pagados responden 402). Reset diario ~00:00 UTC (19:00 local). Quedan ~4052 tarjetas (~41 tandas de 100): una corrida diaria debería alcanzar, o comprar $10 para 1000 requests/día.
+- El job de las 7:05 (Lun–Vie) reintenta solo; el caché se guarda por tanda (`onChunk`), así que es reanudable.
+
+### Consentimiento — primer lote enviado
+
+- `notify-anki` corrió al final del job: **8 propuestas enviadas a Telegram** (`data/automation/telegram-anki-notified.json` creado). Botones `ak:`/`aka` operativos; nada se escribe sin el toque humano.
+- Recomendación al usuario: **no aprobar en bloque**. Las 490 propuestas son casi todas ejercicios de bootcamp (numpy, SQL básico, comandos git/terminal, prep-course JS); `cv.md` ya cubre esas skills y añadirlas lo inflaría. Aprobar solo tarjetas que aporten algo que el CV no tenga.
+
+### Verificación
+
+- `node scripts/check-syntax.mjs` → 2237 OK; `node --check anki-profile-feed.mjs` OK; `bash -n automation/career-anki` OK.
+- 9 suites (inline, anki-followups, apply-assist, notify-anki, notify-followups, anki-feed, anki-apply, relevance-classify, telegram-apply-assist) → **70/70 PASS**.
+- `doctor.mjs` sin onboarding (solo warning advisory de `cv.md`); `scheduler-status` cola 0; `update-system.mjs check` up-to-date 1.40.0.
+
+### Pendiente (sesión nueva)
+
+1. **Decisión de cuota**: esperar el reset (~19:00 local) o añadir $10 en OpenRouter (1000 free requests/día) para terminar la pasada.
+2. **Revisar propuestas** por el flujo de consentimiento (Telegram `aka` o `node anki-profile-apply.mjs --approve <cardId> --target <...> --confirm`). Curación, no bloque.
+3. **Commitear** los fixes de esta sesión (`anki-profile-feed.mjs`, `automation/career-anki`, `tests/anki-profile-feed.test.mjs`, este HANDOFF) — pendiente de confirmación del usuario. Push lo hace el usuario.
+4. Tras aprobar tarjetas: `node reeval-candidates.mjs --summary` y re-evaluar ofertas pendientes.
