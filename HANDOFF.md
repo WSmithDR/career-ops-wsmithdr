@@ -671,3 +671,99 @@ Dos worktrees más (`wt/tg-callbacks`, `wt/notifiers`), integrados y verificados
 2. **Revisar propuestas** por el flujo de consentimiento (Telegram `aka` o `node anki-profile-apply.mjs --approve <cardId> --target <...> --confirm`). Curación, no bloque.
 3. **Commitear** los fixes de esta sesión (`anki-profile-feed.mjs`, `automation/career-anki`, `tests/anki-profile-feed.test.mjs`, este HANDOFF) — pendiente de confirmación del usuario. Push lo hace el usuario.
 4. Tras aprobar tarjetas: `node reeval-candidates.mjs --summary` y re-evaluar ofertas pendientes.
+
+## Estado de la sesión 19 (2026-11-24) — handoff: chat logger de Telegram
+
+### Contexto
+
+- El usuario pidió un **logger de la conversación del bot**: registrar mensajes enviados y recibidos, más un **flujo automático** que detecte oportunidades de mejora "sin que yo tenga que estarte supervisando".
+- En esta sesión **no se escribió código**: solo se localizaron los puntos de instrumentación y se acordó el diseño. Árbol de trabajo limpio; el commit `a29f564c` (fixes Anki de la sesión 18) ya existe — el ítem 3 del pendiente anterior queda cerrado.
+- **No tocar** el flujo Anki: cuota free de OpenRouter bloqueada hasta ~00:00 UTC (19:00 local); las 490 propuestas siguen en standby por decisión del usuario. El job de las 7:05 reanuda solo.
+
+### Diseño acordado (pendiente de implementar)
+
+**1. `lib/telegram-log.mjs` (nuevo)**
+- `telegramLogPath(root)` → `{root}/data/automation/telegram-conversations.jsonl`.
+- `logTelegramEvent(event, root)` → append JSONL `{ts: ISO, ...event}`; texto truncado a 4000 chars; `TELEGRAM_LOG=off` lo desactiva; crea el directorio.
+- `readTelegramEvents(file, { since })` para el revisor.
+- `withLoggedApi(api, root)` → envuelve `sendMessage`, `editMessageText`, `editMessageReplyMarkup`, `answerCallbackQuery`; **no** loguea `getUpdates` (spam de polling). Registra `{dir:'out', kind, chatId, messageId, text, ok, error, source:'bot'}`.
+- `logIncomingUpdate(update, ctx)` → `{dir:'in', kind:'message'|'callback'|'photo'|'document'|'other', chatId, updateId, text|data, authorized}`. Para chats no autorizados **no** guardar el texto (solo chatId).
+
+**2. `scripts/telegram-bot.mjs`**
+- `defaultApi()` (línea ~163) devuelve `withLoggedApi(rawApi(), DEFAULT_ROOT)`; extraer la implementación actual a `rawApi()`.
+- `handleUpdate()` (línea ~1706): llamar `logIncomingUpdate(update, c)` una vez, antes de despachar a `handleCallback`/`handleMessage`.
+- Los tests inyectan `ctx.api` falso y `CAREER_OPS_ROOT` temporal: el logging de salida no corre en tests (bien); el de entrada escribe en el root temporal (inofensivo).
+
+**3. Notificadores** (envíos fuera del bot; etiquetar `source`)
+- `scripts/notify-new-shortlist.mjs` (`telegramSendMessage` local, ~121): loguear tras éxito con `source:'notify-shortlist'`.
+- `scripts/notify-followups.mjs` (`telegramSendMessage` exportada, ~202): ídem `source:'notify-followups'`.
+- `scripts/notify-anki.mjs` (`telegramSendMessage` exportada, ~116): ídem `source:'notify-anki'`.
+- Loguear **dentro** del sender real, no en `opts.sender`, para que los tests con sender falso no escriban.
+
+**4. `scripts/telegram-log-review.mjs` (nuevo)**
+- Flags: `--days N` (7), `--file`, `--json`, `--auto`, `--inbox`, `--state`.
+- Señales: errores salientes (`❌`, `⚠`, "falló", "error", "no encontré", "uncertain"); inbound sin respuesta en 120 s; frases de fricción ES/EN ("no funciona", "no entiendo", "otra vez", "sigue igual", "no aparece"…); comandos repetidos ≥3; conteo de callbacks por tipo; latencia mediana inbound→outbound.
+- `--auto`: analiza solo eventos con `ts > lastTs` del estado `{root}/data/automation/telegram-review-state.json`; si hay señales, añade **un** ítem a `data/agent-inbox.md` con muestras y actualiza `lastTs`; sin señales, no escribe. Modo por defecto (sin `--auto`): solo imprime, nunca escribe.
+
+**5. `scripts/auto-run.mjs`**
+- Añadir tras `notify-followups` (~línea 492), antes de guardar estado: `run('scripts/telegram-log-review.mjs', ['--auto'])`, no fatal, solo si `!DRY_RUN`. (El numerado de pasos ya es inconsistente: 1/3…6/6.)
+
+**6. Tests (`tests/telegram-log.test.mjs`)**
+- Logger: append JSONL, truncado, `TELEGRAM_LOG=off`.
+- `withLoggedApi` con API falsa: loguea out y errores.
+- `logIncomingUpdate`: mensaje/callback; chat no autorizado sin texto.
+- Revisor: conteos con eventos sintéticos; `--auto` escribe un ítem y estado; segunda corrida sin eventos no duplica.
+- Verificación: `node scripts/check-syntax.mjs`, `node --test tests/telegram-log.test.mjs`, `node test-all.mjs` (9 suites actuales 70/70 + nuevas), `doctor.mjs`.
+- Tras implementar: `scripts/telegram-bot-start.sh restart` y enviar `/status`; comprobar 2 líneas JSONL (in + out).
+
+### Decisiones abiertas (confirmar con el usuario antes de codificar)
+1. Retención: un solo JSONL sin purga (propuesto) vs archivos diarios/rotación.
+2. Cadencia del digest: por corrida con señales nuevas (propuesto) vs uno por día.
+3. ¿Loguear los toasts de `answerCallbackQuery`? (propuesto: sí, llevan "❌ error…").
+4. Privacidad de chats no autorizados: solo chatId (propuesto) vs texto completo.
+5. ¿El revisor debe solo señalar, o también redactar propuestas concretas en el inbox? (propuesto v1: señales + muestras).
+
+### Líneas rojas
+- No commitear sin confirmación explícita (AGENTS.md); el push lo hace el usuario.
+- No tocar `.env` ni `config/telegram.env`; el token nunca va al log.
+- No reanudar Anki ni tocar las 490 propuestas sin decisión del usuario.
+
+---
+
+## Estado de la sesión 20 (2026-11-24) — chat logger de Telegram ✅ IMPLEMENTADO
+
+### Decisiones confirmadas (las 5 abiertas de la sesión 19)
+
+1. Retención: **un solo JSONL sin purga** (`data/automation/telegram-conversations.jsonl`).
+2. Digest: **por corrida con señales nuevas** (`auto-run` cada 6 h; sin señales no escribe).
+3. Toasts de `answerCallbackQuery`: **sí se loguean**.
+4. Chats no autorizados: **solo chatId**, nunca texto ni datos de callback.
+5. Revisor v1: **señales + muestras** (sin propuestas redactadas).
+
+### Implementado
+
+- **`lib/telegram-log.mjs`** (nuevo): `telegramLogPath`, `logTelegramEvent` (JSONL, `ts` ISO, texto truncado a 4000, `TELEGRAM_LOG=off`, best-effort: nunca lanza), `readTelegramEvents({since})`, `withLoggedApi` (envuelve `sendMessage`/`editMessageText`/`editMessageReplyMarkup`/`answerCallbackQuery`; no toca `getUpdates`) y `logIncomingUpdate` (message/callback/photo/document/other; no autorizado = solo chatId).
+- **`scripts/telegram-bot.mjs`**: `defaultApi()` ahora devuelve `withLoggedApi(rawApi(), DEFAULT_ROOT)`; `handleUpdate()` registra la entrada una vez antes de despachar. Los tests siguen inyectando `ctx.api` falso (no se loguea salida); la entrada va al root temporal.
+- **Notificadores**: `notify-new-shortlist.mjs` (`source:'notify-shortlist'`), `notify-followups.mjs` (`source:'notify-followups'`) y `notify-anki.mjs` (`source:'notify-anki'`) loguean dentro del sender real, tras éxito o error; `opts.sender` falso en tests no escribe.
+- **`scripts/telegram-log-review.mjs`** (nuevo): `--days` (7), `--file`, `--state`, `--inbox`, `--json`, `--auto`. Señales: errores salientes (❌/⚠/falló/error/no encontré/uncertain), entradas sin respuesta en 120 s, frases de fricción ES/EN, comandos repetidos ≥3; métricas: callbacks por tipo y latencia mediana. `--auto` solo procesa `ts > lastTs` y, si hay señales, añade UN ítem `TELEGRAM-REVIEW:` vía `agent-inbox.mjs add` y guarda `data/automation/telegram-review-state.json`. Sin señales no escribe nada.
+- **`scripts/auto-run.mjs`**: paso 7 tras follow-ups: `run('scripts/telegram-log-review.mjs', ['--auto'])`, no fatal, solo si `!DRY_RUN`.
+- **`tests/telegram-log.test.mjs`** (nuevo, 7 tests): JSONL/truncado, `TELEGRAM_LOG=off`, `withLoggedApi` (ok y error), privacidad de no autorizados, señales del revisor, auto-dedupe por `lastTs`, ítem de una línea.
+
+### Verificación
+
+- `node scripts/check-syntax.mjs` → **2240 OK**.
+- 10 suites (inline, anki-followups, apply-assist, notify-anki, notify-followups, anki-feed, anki-apply, relevance-classify, telegram-apply-assist, telegram-log) → **77/77 PASS** (70 previos + 7 nuevos).
+- `node doctor.mjs --json` → sin onboarding ni faltantes (solo warning advisory pre-existente de `cv.md`).
+- `node update-system.mjs check` → up-to-date 1.40.0.
+- Bot de Telegram **reiniciado** vía systemd (`scripts/telegram-bot-start.sh stop && start`; PID nuevo, `status` OK). El primer mensaje real creará las primeras líneas del JSONL; verificar con `tail data/automation/telegram-conversations.jsonl`.
+
+### Observación operativa (no tocar en esta sesión)
+
+- `data/automation/alert.md` (heartbeat 09:39) reporta `anki`/`scan` MISSED y `triage` ausente del crontab. Causa de los dos primeros: cron arrancó hoy a las 08:55, después de los slots 07:05/07:17; `anki` ya tiene una corrida manual a las 10:13 y `scan` correrá mañana. El de `triage` es un **falso positivo persistente**: heartbeat exige `run-job triage` en crontab, pero triage se gestiona por systemd (`career-ops-triage.timer`). Candidato a fix pequeño en `automation/heartbeat` (aceptar la unidad systemd o quitar triage de la validación de crontab).
+
+### Pendiente (sesión nueva)
+
+1. ✅ **Commiteado** en `7a15164b` (`feat(telegram): registrar la conversación y revisar señales de fricción`). Push lo hace el usuario; la rama queda ahead de `origin/main`.
+2. Verificar el primer par in/out real en el JSONL (`tail data/automation/telegram-conversations.jsonl`) y, si hay señales, que `auto-run` deje el ítem en `data/agent-inbox.md` sin duplicar. El bot ya corre con el código nuevo (systemd, reiniciado en esta sesión).
+3. **Siguiente tarea acordada:** arreglar el falso positivo de `triage` en `automation/heartbeat` (aceptar `career-ops-triage.timer`/systemd o sacar triage de la validación de crontab), y confirmar que `alert.md` se limpia en el siguiente heartbeat sano.
+4. Anki sigue en standby (cuota free OpenRouter hasta ~00:00 UTC; 490 propuestas sin aprobar) — no tocar sin decisión del usuario.
