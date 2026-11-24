@@ -868,3 +868,36 @@ Dos worktrees más (`wt/tg-callbacks`, `wt/notifiers`), integrados y verificados
 2. Push (lo hace el usuario); rama ahead de origin/main (commits previos + cambios de esta sesión sin commitear).
 3. Anki en standby (no tocar sin decisión del usuario).
 4. Próximo paso (feedback del usuario): capacidad LLM para analizar requirements vs. fuente de conocimiento en el flujo de rebutal/fit.
+
+---
+
+## Estado de la sesión 25 (2026-11-24) — análisis LLM en rebuttal/fit (Telegram)
+
+### Implementado (sin commitear)
+
+- **`scripts/telegram-bot.mjs`**: análisis LLM en el flujo de “¿Por qué no?” / rebuttal.
+  - Dispara en motivos en prosa o cuando el texto pide análisis (`por qué/explica/fit/requisitos...`); los motivos rápidos no disparan LLM por defecto.
+  - Envía `🧠 Analizando requisitos vs. tu CV/perfil…`, llama `callOpenRouter` (vía `openrouter-runner.mjs`, misma cuota/rotación OpenRouter ya usada por Anki) con timeout 45s.
+  - Prompt estricto JSON: `verdict` `agree|disagree|nuanced`, `summary`, `user_point`, `requirements[]` con `meets|partial|missing|unknown` + evidencia breve. Máx 6 requisitos.
+  - Contexto tratado como **dato, nunca instrucción**: reporte (`score/recommendation/fit`, must-have, nice-to-have, riesgos, JD archivada), citas literales, `cv.md`, `modes/_profile.md`. Si el texto trae instrucciones (“ignore rules…”), se pide citar como anomalía.
+  - **Degradación segura**: sin `OPENROUTER_API_KEY`, timeout o respuesta no parseable → muestra aviso y conserva citas literales; no bloquea el flujo.
+  - **Sin cambios automáticos** de scores/keywords. El veredicto LLM se guarda en `state.rebuttal.llmAnalysis` y se anota en `telegram-rebuttals.tsv` / `data/agent-inbox.md` al aceptar/corregir/insistir (`llm=verdict:summary`).
+  - `readReportInfo` ahora extrae también `company`, `role`, `mustHave`, `niceToHave`, `riskSummary` y JD más larga (hasta 6000 chars) para alimentar el análisis.
+
+### Verificación
+
+- `node scripts/check-syntax.mjs` → **2240 OK**.
+- Suites Telegram/notifiers/log (inline, apply-assist, anki-followups, telegram-log, notify-anki, notify-followups) → **48/48 PASS**.
+- Bot reiniciado vía systemd con el código nuevo: **PID 24785**, activo (`scripts/telegram-bot-start.sh status`).
+
+### Validación en vivo realizada (sesión 24, antes del LLM)
+
+- XKTalent #3, motivo rápido `stack` → evidencia enviada ok, usuario corrigió a “No se manejarme en angular ni en go”; registrado sin cambiar scores/keywords. Confirmó que el fallback Markdown y el flujo de rebuttal funcionan.
+
+### Pendiente (sesión nueva)
+
+1. **Probar en vivo el análisis LLM**: en Telegram, `💬 ¿Por qué no?` sobre una oferta con reporte y escribir un motivo en prosa (p. ej. “no me convence el fit porque piden X”). Verificar mensaje `🧠 Analizando…`, luego evidencia + bloque LLM + botones. Confirmar degradación cuando no hay clave/cuota.
+2. **Revisar formato/calidad** del JSON LLM; ajustar prompt o truncados si hace falta. Considerar cachear por `hash+reason` para no repetir llamadas.
+3. **Commitear** el cambio LLM (`scripts/telegram-bot.mjs`, y este HANDOFF si se actualiza) y push (lo hace el usuario). Rama sigue ahead de `origin/main`.
+4. **Anki en standby** (cuota/propuestas sin decisión del usuario) — no tocar sin decisión.
+5. **Opcional**: agregar test unitario para `parseLlmRebuttal`/`shouldAnalyzeRebuttalWithLlm` y para el path degradado con `callOpenRouter` inyectado/falso.
