@@ -767,3 +767,76 @@ Dos worktrees más (`wt/tg-callbacks`, `wt/notifiers`), integrados y verificados
 2. Verificar el primer par in/out real en el JSONL (`tail data/automation/telegram-conversations.jsonl`) y, si hay señales, que `auto-run` deje el ítem en `data/agent-inbox.md` sin duplicar. El bot ya corre con el código nuevo (systemd, reiniciado en esta sesión).
 3. **Siguiente tarea acordada:** arreglar el falso positivo de `triage` en `automation/heartbeat` (aceptar `career-ops-triage.timer`/systemd o sacar triage de la validación de crontab), y confirmar que `alert.md` se limpia en el siguiente heartbeat sano.
 4. Anki sigue en standby (cuota free OpenRouter hasta ~00:00 UTC; 490 propuestas sin aprobar) — no tocar sin decisión del usuario.
+
+---
+
+## Estado de la sesión 21 (2026-11-24) — heartbeat systemd + handoff a fase pruebas
+
+### Fix `automation/heartbeat` — ✅ COMPLETADO y COMMITEADO (`6a4c0360`)
+
+- **Causa:** falso positivo `CRONTAB — no entry... triage` (triage corre vía systemd `career-ops-triage.timer`, no crontab) y falso positivo `MISSED scan` (scan corre vía systemd `career-ops-scan.timer` → `auto-run.mjs`, que no escribe al ledger de run-job).
+- **Fix:** nueva fn `systemd_timer_active()` (timer de usuario o de sistema). Crontab: si job no está en crontab pero tiene timer activo → no reporta. Ledger (MISSED): si job tiene timer activo → no se marca por antigüedad/falta; se sigue chequeando FAILED si hay entrada de hoy con salida no-cero.
+- **Verificación:** `bash -n` OK; `./automation/heartbeat` → `all scheduled jobs healthy`; `alert.md` eliminado (limpio). Commiteado `6a4c0360`. Tree limpio salvo este commit.
+
+### Logger (Telegram) — estado
+
+- Código completo y commiteado (`7a15164b` feat + `f6fcc512` docs): `lib/telegram-log.mjs`, bot, notificadores, `telegram-log-review.mjs`, step 7 de `auto-run.mjs`, tests 7 nuevos (total 77/77 PASS).
+- Decisiones confirmadas (sesión 20): JSONL único sin purga; digest por corrida con señales nuevas; toasts logueados; chats no autorizados solo chatId; revisor v1 = señales + muestras.
+- `readTelegramEvents`: file ausente → `[]`; línea corrupta → se ignora; escritura crea dir+file. Toggle `TELEGRAM_LOG=off`.
+- **Falta:** primer par in/out real (JSONL aún no existe) → `tail` → si señales, `auto-run` step 7 → inbox + `lastTs`.
+
+### Pendiente (sesión nueva — FASE PRUEBAS)
+
+1. **Fase pruebas (objetivo de esta sesión nueva):** regresión sobre cambios de esta sesión (heartbeat bash + logger mjs). Logger: re-run `tests/telegram-log.test.mjs` (7/7) + `node scripts/check-syntax.mjs`. Heartbeat: `bash -n` (ya OK) + run manual.
+2. Push (lo hace el usuario); rama ahead de `origin/main`.
+3. Anki en standby (no tocar sin decisión del usuario).
+
+---
+
+## Estado de la sesión 22 (2026-11-24) — fase de pruebas completada; handoff a sesión fresca
+
+### Fase de pruebas — ✅ COMPLETADA
+
+- Objetivo de la sesión nueva (heredado de la sesión 21): regresión sobre los cambios de esta sesión (heartbeat bash + logger mjs).
+- `node scripts/check-syntax.mjs` → **2240 OK** · `node --test tests/telegram-log.test.mjs` → **7/7 PASS** · `bash -n automation/heartbeat` → OK.
+- `./automation/heartbeat` → **`all scheduled jobs healthy`** (exit 0) · `data/automation/alert.md` limpio (ausente).
+
+### Primer par in/out real (Telegram) — estado
+
+- JSONL `data/automation/telegram-conversations.jsonl`: **aún no existe** → sin eventos reales capturados todavía.
+- Revisor (`telegram-log-review.mjs --json`): OK · 0 eventos · sin señales · exit 0.
+- Write path del logger: verificado end-to-end (crea el archivo en la ruta esperada; probado y limpiado).
+- Bot: `career-ops-telegram-bot.service` → **active (running)** (PID 10650, desde 10:44:14 local; último poll error 16:20:58Z, sin errores nuevos desde).
+
+### Pendiente (sesión nueva — continuación)
+
+1. Push (lo hace el usuario); rama ahead de `origin/main` por 4 commits.
+2. Anki en standby (no tocar sin decisión del usuario).
+3. Próximo: generar primer par real en el JSONL (mensaje real al bot / disparar notify) → `tail data/automation/telegram-conversations.jsonl` → si señales, `auto-run` step 7 → inbox + `lastTs`.
+
+---
+
+## Estado de la sesión 23 (2026-11-24) — continuación: primer par real + hilos de Telegram
+
+### Ítem 3 del pendiente sesión 22 — ✅ CERRADO
+
+- **Primer par real en el JSONL disparado:** dry-run notify → 8 ofertas nuevas en "Worth a look" (1 ya notificada) → envío real (`scripts/notify-new-shortlist.mjs`) → **7 enviadas**, JSONL `data/automation/telegram-conversations.jsonl` creado con **9 eventos outbound** (`source: notify-shortlist`, ts 2026-11-24T17:13–17:14Z), incluido 1 error saliente (XKTalty, `ok:false`).
+- **Revisor:** señal de error saliente → `--auto` → ítem `TELEGRAM-REVIEW:` añadido a `data/agent-inbox.md` → 2do run sin señales nuevas (dedupe por `lastTs` OK) → estado en `data/automation/telegram-review-state.json` (`lastTs: 2026-11-24T17:14:01.329Z`).
+
+### Feature: hilo por "por qué no" (reply-to-message) — ✅ IMPLEMENTADO + TESTS
+
+- `scripts/telegram-bot.mjs`:
+  - `sendRebuttalPrompt` → `sendMessage(..., { reply_markup, reply_to_message_id: state?.messageId })`.
+  - Prompt `💬 ¿Por qué descartas esta oferta? ...` → `reply_to_message_id: state?.messageId`.
+  - Prose `📝 Motivo guardado` → `reply_to_message_id: state?.messageId`.
+  - Outcome rebuttal (`✅ Respetar` / `💪 Insistir`) → `reply_to_message_id: state?.messageId`.
+  - `handleCallback` captura `cb.message.message_id` → `state.messageId`.
+- Tests: aserciones `prompt.opts.reply_to_message_id === 55` en `tests/telegram-bot-inline.test.mjs`.
+- Suites Telegram (inline, apply-assist, anki-followups, log, notify-anki, notify-followups) → **50/50 PASS** · `node scripts/check-syntax.mjs` → **2240 OK**.
+
+### Pendiente (sesión nueva — continuación)
+
+1. **Validar en vivo el hilo:** el usuario pulsa `💬 ¿Por qué no?` en un mensaje de shortlist real del bot y responde (quick reason o texto libre); luego `tail data/automation/telegram-conversations.jsonl` + `scripts/telegram-bot-start.sh logs`. Bot con el código nuevo: reiniciado (systemd PID 10650, start 10:56).
+2. Push (lo hace el usuario); rama ahead de `origin/main` por 4 commits (+ HANDOFF.md sin commitear).
+3. Anki en standby (no tocar sin decisión del usuario).
+4. Próximo paso (feedback del usuario): capacidad LLM para analizar requirements vs. fuente de conocimiento en el flujo de rebutal/fit.

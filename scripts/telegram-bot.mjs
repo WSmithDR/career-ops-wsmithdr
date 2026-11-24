@@ -879,7 +879,7 @@ async function sendRebuttalPrompt(chatId, feedback, ctx, state = null) {
   lines.push('', '¿Qué hacemos con este motivo? Nada cambia scores ni keywords sin tu confirmación.');
   const hash = feedback.selected[0].hash;
   if (state) state.rebuttal = { hash, reason: feedback.reason, evidence, at: isoDate(ctx) };
-  await ctx.api.sendMessage(chatId, lines.join('\n'), { reply_markup: rebuttalKeyboard(hash) });
+  await ctx.api.sendMessage(chatId, lines.join('\n'), { reply_markup: rebuttalKeyboard(hash), reply_to_message_id: state?.messageId ?? undefined });
 }
 
 function lastDecisionFor(hash, root) {
@@ -1461,6 +1461,7 @@ async function handleCallback(cb, ctx) {
     const offers = parseShortlist(ctx.root);
     let state = loadSelection(ctx.root);
     if (state.chatId && String(state.chatId) !== String(chatId)) state = { ...state, chatId: String(chatId), messageId: null, selected: [], decided: {}, pending: null };
+    if (!state.messageId && cb?.message?.message_id) state.messageId = cb.message.message_id;
 
     if (data.type === 'o') {
       const offer = findOfferByHash(data.hash, ctx.root);
@@ -1508,6 +1509,7 @@ async function handleCallback(cb, ctx) {
         saveSelection(state, ctx.root, isoDate(ctx));
         await ctx.api.sendMessage(chatId, '💬 ¿Por qué descartas esta oferta? Elige un motivo o escribe el tuyo en una frase.', {
           reply_markup: quickReasonKeyboard(data.hash),
+          reply_to_message_id: state?.messageId ?? undefined,
         });
         answer = 'Elige motivo';
         return;
@@ -1551,7 +1553,7 @@ async function handleCallback(cb, ctx) {
       }
       await ctx.api.sendMessage(chatId, data.outcome === 'accept'
         ? '✅ Motivo respetado y registrado. No se cambiaron scores ni keywords.'
-        : '💪 Insistencia registrada junto a la evidencia citada. Queda nota para revisión humana; no se cambiaron scores ni keywords.');
+        : '💪 Insistencia registrada junto a la evidencia citada. Queda nota para revisión humana; no se cambiaron scores ni keywords.', { reply_to_message_id: state?.messageId ?? undefined });
       state.rebuttal = null;
       saveSelection(state, ctx.root, isoDate(ctx));
       answer = data.outcome === 'accept' ? 'Descarte respetado' : 'Insistencia registrada';
@@ -1625,7 +1627,7 @@ async function handleMessage(update, ctx = {}) {
     if (pending.kind === 'why') {
       const feedback = await storeFeedback(pending.hashes || [], reason, 'prose', ctx);
       for (const h of pending.hashes || []) state.decided = { ...(state.decided || {}), [h]: reason };
-      await ctx.api.sendMessage(chat.id, `📝 Motivo guardado: "${reason}". No cambia scores ni keywords sin confirmación.`);
+      await ctx.api.sendMessage(chat.id, `📝 Motivo guardado: "${reason}". No cambia scores ni keywords sin confirmación.`, { reply_to_message_id: state?.messageId ?? undefined });
       await sendRebuttalPrompt(chat.id, feedback, ctx, state);
       state.pending = null;
       saveSelection(state, ctx.root, isoDate(ctx));

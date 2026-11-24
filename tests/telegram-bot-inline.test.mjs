@@ -260,6 +260,7 @@ test('free-prose rejection after w callback is stored as prose and flags instruc
   await bot.handleUpdate(callback(`w:${offers[0].hash}`, 'cb-w'), ctx);
   const prompt = api.calls.find((c) => c.method === 'sendMessage' && c.text.includes('Elige un motivo'));
   assert.ok(prompt);
+  assert.equal(prompt.opts.reply_to_message_id, 55);
   const actions = prompt.opts.reply_markup.inline_keyboard.map((row) => row[0].callback_data);
   assert.deepEqual(actions, ['wr:salary:' + offers[0].hash, 'wr:location:' + offers[0].hash,
     'wr:seniority:' + offers[0].hash, 'wr:stack:' + offers[0].hash, 'wr:company:' + offers[0].hash]);
@@ -322,6 +323,7 @@ test('rejection shows evidence with rebuttal buttons and records an accepted out
   await bot.handleUpdate(callback(bot.encodeCallback({ type: 'wr', reason: 'salary', hash: offers[0].hash }), 'cb-wr'), ctx);
   const prompt = api.calls.find((c) => c.method === 'sendMessage' && c.text.includes('Evidencia para revisar tu descarte'));
   assert.ok(prompt);
+  assert.equal(prompt.opts.reply_to_message_id, 55);
   assert.match(prompt.text, /Citas literales: .*cv\.md: "/);
   const actions = prompt.opts.reply_markup.inline_keyboard[0].map((b) => b.callback_data);
   assert.deepEqual(actions, [
