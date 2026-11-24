@@ -72,6 +72,15 @@ last_run() {
 PROBLEMS=()
 add_problem() { PROBLEMS+=("$1"); }
 
+# Un job puede estar programado en crontab o en un timer systemd (de usuario,
+# p. ej. triage, o del sistema, p. ej. scan). Un timer activo descarta el
+# faltante de crontab y la antigüedad del ledger sin perder la detección de
+# entradas realmente perdidas.
+systemd_timer_active() {
+  systemctl --user is-active --quiet "career-ops-${1}.timer" 2>/dev/null \
+    || systemctl is-active --quiet "career-ops-${1}.timer" 2>/dev/null
+}
+
 for row in $SCHEDULE; do
   [ -n "$row" ] || continue
   IFS='|' read -r job dow at grace <<< "$row"
@@ -85,7 +94,13 @@ for row in $SCHEDULE; do
   last_exit="${last%%$'\t'*}"
   last_date="${last##*$'\t'}"
 
-  if [ -z "$last" ]; then
+  # Un job gestionado por un timer systemd (de usuario o del sistema) se ejecuta
+  # según su propio calendario; el ledger de run-job solo registra las corridas
+  # por crontab. No marcar MISSED solo por falta o antigüedad de entrada en el
+  # ledger. Se sigue chequeando FAILED si hoy hay una entrada con salida no-cero.
+  if systemd_timer_active "$job"; then
+    :
+  elif [ -z "$last" ]; then
     add_problem "MISSED  $job — due daily at ${at:0:2}:${at:2:2}, no run has EVER been recorded in $LEDGER"
   elif [ "$last_date" != "$TODAY" ]; then
     add_problem "MISSED  $job — due today at ${at:0:2}:${at:2:2}, last run was $last_date (exit $last_exit)"
@@ -107,7 +122,9 @@ done
 INSTALLED=$(crontab -l 2>/dev/null)
 for job in anki scan triage recheck harvest selftest heartbeat; do
   if [[ ! $INSTALLED =~ run-job\"?[[:space:]]+$job([[:space:]]|$) ]]; then
-    add_problem "CRONTAB — no entry found invoking 'run-job $job'. The schedule is incomplete."
+    if ! systemd_timer_active "$job"; then
+      add_problem "CRONTAB — no entry found invoking 'run-job $job'. The schedule is incomplete."
+    fi
   fi
 done
 
