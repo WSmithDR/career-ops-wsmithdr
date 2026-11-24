@@ -120,22 +120,8 @@ function parseShortlist(text) {
   return { sections, total: counter };
 }
 
-function telegramSendMessage(chatId, text, replyMarkup) {
-  if (DRY_RUN) {
-    log('[dry-run] Telegram:', text.slice(0, 140).replace(/\n/g, ' | '));
-    return { ok: true };
-  }
-  if (!TOKEN || !CHAT_ID) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID');
-
-  const body = {
-    chat_id: chatId,
-    text,
-    parse_mode: 'Markdown',
-    disable_web_page_preview: false,
-  };
-  if (replyMarkup) body.reply_markup = replyMarkup;
+function telegramSendOnce(chatId, body) {
   const payload = JSON.stringify(body);
-
   const script = `
     import { request } from 'node:https';
     const data = ${JSON.stringify(payload)};
@@ -147,28 +133,43 @@ function telegramSendMessage(chatId, text, replyMarkup) {
     const req = request(opts, (res) => {
       let body = '';
       res.on('data', c => body += c);
-      res.on('end', () => {
-        console.log(JSON.stringify({ status: res.statusCode }));
-        process.exit(res.statusCode >= 200 && res.statusCode < 300 ? 0 : 1);
-      });
+      res.on('end', () => { process.stdout.write(body); process.exit(res.statusCode >= 200 && res.statusCode < 300 ? 0 : 1); });
     });
     req.on('error', (e) => { console.error(e.message); process.exit(1); });
     req.write(data); req.end();
   `;
-
   try {
-    execFileSync(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe', timeout: 30_000 });
-    logTelegramEvent({
-      dir: 'out', kind: 'sendMessage', source: 'notify-shortlist', chatId, text, ok: true,
-    }, DATA_ROOT);
-    return { ok: true };
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe', timeout: 30_000, encoding: 'utf-8' });
+    return { ok: true, raw: out };
   } catch (e) {
-    logTelegramEvent({
-      dir: 'out', kind: 'sendMessage', source: 'notify-shortlist', chatId, text, ok: false, error: e.message,
-    }, DATA_ROOT);
-    err('✗ Error enviando a Telegram:', e.message);
-    return { ok: false, error: e.message };
+    const raw = String(e?.stdout || e?.stderr || e?.message || e);
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    return { ok: false, raw, parsed };
   }
+}
+
+function telegramSendMessage(chatId, text, replyMarkup) {
+  if (DRY_RUN) {
+    log('[dry-run] Telegram:', text.slice(0, 140).replace(/\n/g, ' | '));
+    return { ok: true };
+  }
+  if (!TOKEN || !CHAT_ID) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID');
+
+  const body = { chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: false };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  let res = telegramSendOnce(chatId, body);
+  if (!res.ok && /can't parse entities|parse entities/i.test(String(res.parsed?.description || res.raw))) {
+    log('Telegram Markdown parse failed, retrying without parse_mode');
+    const { parse_mode: _pm, ...plain } = body;
+    res = telegramSendOnce(chatId, plain);
+  }
+  logTelegramEvent({
+    dir: 'out', kind: 'sendMessage', source: 'notify-shortlist', chatId, text, ok: res.ok,
+    ...(res.ok ? {} : { error: String(res.parsed?.description || res.raw).slice(0, 500) }),
+  }, DATA_ROOT);
+  if (!res.ok) err(`✗ Telegram error: ${String(res.parsed?.description || res.raw).slice(0, 200)}`);
+  return { ok: res.ok };
 }
 
 function buildOfferMessage(offer) {

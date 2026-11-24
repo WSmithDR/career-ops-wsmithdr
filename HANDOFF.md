@@ -834,9 +834,37 @@ Dos worktrees más (`wt/tg-callbacks`, `wt/notifiers`), integrados y verificados
 - Tests: aserciones `prompt.opts.reply_to_message_id === 55` en `tests/telegram-bot-inline.test.mjs`.
 - Suites Telegram (inline, apply-assist, anki-followups, log, notify-anki, notify-followups) → **50/50 PASS** · `node scripts/check-syntax.mjs` → **2240 OK**.
 
-### Pendiente (sesión nueva — continuación)
+### Pendiente sesión 23 — estado
 
-1. **Validar en vivo el hilo:** el usuario pulsa `💬 ¿Por qué no?` en un mensaje de shortlist real del bot y responde (quick reason o texto libre); luego `tail data/automation/telegram-conversations.jsonl` + `scripts/telegram-bot-start.sh logs`. Bot con el código nuevo: reiniciado (systemd PID 10650, start 10:56).
-2. Push (lo hace el usuario); rama ahead de `origin/main` por 4 commits (+ HANDOFF.md sin commitear).
+1. **Validar en vivo el hilo:** ✅ disparado en vivo (2026-11-24T17:18Z) — el usuario pulsó `w:` + `wr:seniority` + `wr:stack` sobre Okta. El flujo mecánico y el registro en JSONL/decisiones funcionaron, pero el envío de evidencia falló por parseo Markdown de Telegram (ver sesión 24). Re-validación pendiente con el bot reiniciado.
+2. Push (lo hace el usuario); rama ahead de origin/main por 5 commits.
+3. Anki en standby (no tocar sin decisión del usuario).
+4. Próximo paso (feedback del usuario): capacidad LLM para analizar requirements vs. fuente de conocimiento en el flujo de rebutal/fit.
+
+---
+
+## Estado de la sesión 24 (2026-11-24) — bug live de parseo Markdown en evidencia rebutal
+
+### Bug encontrado en la validación en vivo (sesión 23)
+
+- JSONL (`data/automation/telegram-conversations.jsonl`) mostró el flujo real: `w:3c9fb9049fa79977` → prompt de motivo → `wr:seniority:...` y `wr:stack:...`.
+- Los dos envíos de evidencia fallaron: `ok:false, error:"Bad Request: can't parse entities: Can't find end of the entity starting at byte offset 223/541"`. Causa: `parse_mode: 'Markdown'` legacy + citas dinámicas de CV/reporte con marcadores `**...**` desbalanceaban la entidad; el bot igualmente respondió `answerCallbackQuery "Motivo registrado"` (engañoso).
+
+### Fix aplicado
+
+- `scripts/telegram-bot.mjs`: `mdSafe()` elimina marcadores de entidad Markdown (`* _ \` [ ] ~ \`) de los valores dinámicos interpolados en `sendRebuttalPrompt` (empresa, rol, motivo, citas de evidencia). El send ahora verifica `res.ok === false` y lanza, para que el `catch` de `handleCallback` responda con `❌ ...` en vez de "Motivo registrado".
+- `tests/telegram-bot-inline.test.mjs`: regresión nueva — evidencia con `**Senior Engineer**` en `cv.md` no contiene `**` en el cuerpo del mensaje enviado y conserva `reply_to_message_id`.
+
+### Verificación
+
+- `node --check scripts/telegram-bot.mjs` OK.
+- 6 suites Telegram relacionadas (inline, apply-assist, log, anki-followups, notify-anki, notify-followups) → **48/48 PASS**.
+- `node scripts/check-syntax.mjs` → **2240 OK**.
+- Bot reiniciado vía systemd: PID **21194**, activo (`scripts/telegram-bot-start.sh status`).
+
+### Pendiente (sesión nueva)
+
+1. **Re-validar en vivo el hilo** con el fix: el usuario pulsa `💬 ¿Por qué no?` en una oferta del shortlist y responde (razón rápida o texto libre); confirmar que llega la evidencia con citas y los botones `✅ Respetar / ✏️ Corregir / 💪 Insistir`. Luego `tail data/automation/telegram-conversations.jsonl` + `scripts/telegram-bot-start.sh logs`.
+2. Push (lo hace el usuario); rama ahead de origin/main (commits previos + cambios de esta sesión sin commitear).
 3. Anki en standby (no tocar sin decisión del usuario).
 4. Próximo paso (feedback del usuario): capacidad LLM para analizar requirements vs. fuente de conocimiento en el flujo de rebutal/fit.

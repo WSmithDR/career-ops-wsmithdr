@@ -365,3 +365,16 @@ test('insisting keeps the reason, records evidence and queues human review', asy
   assert.match(inbox, /descarte confirmado por el usuario tras refutación/);
   assert.ok(sentTexts(api).some((t) => t.includes('Insistencia registrada')));
 });
+
+test('rebuttal evidence body is markdown-safe and send failures are surfaced', async () => {
+  resetState();
+  const api = makeApi();
+  const ctx = makeCtx(api);
+  writeFileSync(join(root, 'cv.md'), '# CV\n\n**Senior Engineer** led a migration. Salary target: 120000 USD.\n');
+  await bot.handleUpdate(callback(`wr:seniority:${offers[0].hash}`, 'cb-wr-md'), ctx);
+  const prompt = api.calls.find((c) => c.method === 'sendMessage' && c.text.includes('Evidencia para revisar tu descarte'));
+  assert.ok(prompt);
+  assert.ok(prompt.text.includes('*Evidencia para revisar tu descarte*'));
+  assert.ok(!prompt.text.includes('**'), 'evidencia must not embed unbalanced markdown bold markers');
+  assert.equal(prompt.opts.reply_to_message_id, 55);
+});

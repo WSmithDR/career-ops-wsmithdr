@@ -161,12 +161,25 @@ function telegramApi(method, payload) {
   });
 }
 
+function isMarkdownParseError(res) {
+  const desc = String(res?.description || res?.error || '');
+  return res?.ok === false && /can't parse entities|parse entities/i.test(desc);
+}
+
+async function withMarkdownFallback(method, payload) {
+  const res = await telegramApi(method, payload);
+  if (!isMarkdownParseError(res) || !payload?.parse_mode) return res;
+  const { parse_mode: _pm, ...plain } = payload;
+  log(`telegram ${method}: Markdown parse failed, retrying without parse_mode`);
+  return telegramApi(method, plain);
+}
+
 function rawApi() {
   return {
-    sendMessage: (chatId, text, opts = {}) => telegramApi('sendMessage', {
+    sendMessage: (chatId, text, opts = {}) => withMarkdownFallback('sendMessage', {
       chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: true, ...opts,
     }),
-    editMessageText: (chatId, messageId, text, opts = {}) => telegramApi('editMessageText', {
+    editMessageText: (chatId, messageId, text, opts = {}) => withMarkdownFallback('editMessageText', {
       chat_id: chatId, message_id: messageId, text, parse_mode: 'Markdown', disable_web_page_preview: true, ...opts,
     }),
     editMessageReplyMarkup: (chatId, messageId, reply_markup = { inline_keyboard: [] }) => telegramApi('editMessageReplyMarkup', {
@@ -870,16 +883,23 @@ function rebuttalEvidence(evidence) {
   return text.length > 600 ? `${text.slice(0, 599)}…` : text;
 }
 
+const MD_UNSAFE_CHARS = new Set(['*', '_', '`', '[', ']', '~', '\\']);
+
+function mdSafe(value) {
+  return String(value ?? '').split('').filter((c) => !MD_UNSAFE_CHARS.has(c)).join('');
+}
+
 async function sendRebuttalPrompt(chatId, feedback, ctx, state = null) {
   if (!feedback?.selected?.length) return;
   const evidence = rebuttalEvidence(feedback.evidence);
   const lines = ['🔎 *Evidencia para revisar tu descarte*'];
-  for (const o of feedback.selected) lines.push(`- #${o.id} ${sanitizeProse(o.company)} — ${sanitizeProse(o.role)}: motivo "${feedback.reason}"`);
-  if (evidence) lines.push('', `Citas literales: ${evidence}`);
+  for (const o of feedback.selected) lines.push(`- #${o.id} ${mdSafe(sanitizeProse(o.company))} — ${mdSafe(sanitizeProse(o.role))}: motivo "${mdSafe(feedback.reason)}"`);
+  if (evidence) lines.push('', `Citas literales: ${mdSafe(evidence)}`);
   lines.push('', '¿Qué hacemos con este motivo? Nada cambia scores ni keywords sin tu confirmación.');
   const hash = feedback.selected[0].hash;
   if (state) state.rebuttal = { hash, reason: feedback.reason, evidence, at: isoDate(ctx) };
-  await ctx.api.sendMessage(chatId, lines.join('\n'), { reply_markup: rebuttalKeyboard(hash), reply_to_message_id: state?.messageId ?? undefined });
+  const res = await ctx.api.sendMessage(chatId, lines.join('\n'), { reply_markup: rebuttalKeyboard(hash), reply_to_message_id: state?.messageId ?? undefined });
+  if (res && res.ok === false) throw new Error(String(res.error || 'sendMessage failed'));
 }
 
 function lastDecisionFor(hash, root) {

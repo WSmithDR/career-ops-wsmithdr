@@ -200,12 +200,7 @@ export function saveNotified(path, state) {
   renameSync(tmp, path);
 }
 
-export function telegramSendMessage({ chatId, text, replyMarkup, root }) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token || !chatId) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID');
-  const logRoot = root ?? process.env.CAREER_OPS_ROOT ?? process.cwd();
-  const body = { chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: false };
-  if (replyMarkup) body.reply_markup = replyMarkup;
+function telegramSendOnce(token, body) {
   const payload = JSON.stringify(body);
   const script = `
     import { request } from 'node:https';
@@ -218,26 +213,39 @@ export function telegramSendMessage({ chatId, text, replyMarkup, root }) {
     const req = request(opts, (res) => {
       let body = '';
       res.on('data', c => body += c);
-      res.on('end', () => {
-        console.log(JSON.stringify({ status: res.statusCode }));
-        process.exit(res.statusCode >= 200 && res.statusCode < 300 ? 0 : 1);
-      });
+      res.on('end', () => { process.stdout.write(body); process.exit(res.statusCode >= 200 && res.statusCode < 300 ? 0 : 1); });
     });
     req.on('error', (e) => { console.error(e.message); process.exit(1); });
     req.write(data); req.end();
   `;
   try {
     execFileSync(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe', timeout: 30_000 });
-    logTelegramEvent({
-      dir: 'out', kind: 'sendMessage', source: 'notify-followups', chatId, text, ok: true,
-    }, logRoot);
     return { ok: true };
   } catch (e) {
-    logTelegramEvent({
-      dir: 'out', kind: 'sendMessage', source: 'notify-followups', chatId, text, ok: false, error: e.message,
-    }, logRoot);
-    return { ok: false, error: e.message };
+    const raw = String(e?.stdout || e?.stderr || e?.message || e);
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    return { ok: false, raw, parsed };
   }
+}
+
+export function telegramSendMessage({ chatId, text, replyMarkup, root }) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token || !chatId) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID');
+  const logRoot = root ?? process.env.CAREER_OPS_ROOT ?? process.cwd();
+  const body = { chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: false };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  let res = telegramSendOnce(token, body);
+  if (!res.ok && /can't parse entities|parse entities/i.test(String(res.parsed?.description || res.raw))) {
+    const { parse_mode: _pm, ...plain } = body;
+    res = telegramSendOnce(token, plain);
+  }
+  logTelegramEvent({
+    dir: 'out', kind: 'sendMessage', source: 'notify-followups', chatId, text, ok: res.ok,
+    ...(res.ok ? {} : { error: String(res.parsed?.description || res.raw).slice(0, 500) }),
+  }, logRoot);
+  if (!res.ok) throw new Error(String(res.parsed?.description || res.raw));
+  return { ok: true };
 }
 
 export async function runNotifyFollowups(opts = {}) {
