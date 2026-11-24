@@ -23,6 +23,7 @@ import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { offerHash, encodeCallback } from '../scripts/telegram-bot.mjs';
+import { logTelegramEvent } from '../lib/telegram-log.mjs';
 
 const DATA_ROOT = process.env.CAREER_OPS_ROOT || process.cwd();
 const SHORTLIST = join(DATA_ROOT, 'data', 'shortlist.md');
@@ -157,8 +158,14 @@ function telegramSendMessage(chatId, text, replyMarkup) {
 
   try {
     execFileSync(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe', timeout: 30_000 });
+    logTelegramEvent({
+      dir: 'out', kind: 'sendMessage', source: 'notify-shortlist', chatId, text, ok: true,
+    }, DATA_ROOT);
     return { ok: true };
   } catch (e) {
+    logTelegramEvent({
+      dir: 'out', kind: 'sendMessage', source: 'notify-shortlist', chatId, text, ok: false, error: e.message,
+    }, DATA_ROOT);
     err('✗ Error enviando a Telegram:', e.message);
     return { ok: false, error: e.message };
   }

@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { request } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { writeTraceRecord, isVerifiedSubmit, trackerDecision } from '../lib/apply-trace.mjs';
+import { withLoggedApi, logIncomingUpdate } from '../lib/telegram-log.mjs';
 import { escapeFormulaCell } from '../lib/tsv-formula-escape.mjs';
 import { resolveColumns, parseTrackerRow } from '../tracker-parse.mjs';
 
@@ -160,7 +161,7 @@ function telegramApi(method, payload) {
   });
 }
 
-function defaultApi() {
+function rawApi() {
   return {
     sendMessage: (chatId, text, opts = {}) => telegramApi('sendMessage', {
       chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: true, ...opts,
@@ -174,6 +175,10 @@ function defaultApi() {
     answerCallbackQuery: (id, opts = {}) => telegramApi('answerCallbackQuery', { callback_query_id: id, ...opts }),
     getUpdates: (opts = {}) => telegramApi('getUpdates', opts),
   };
+}
+
+function defaultApi() {
+  return withLoggedApi(rawApi(), DEFAULT_ROOT);
 }
 
 function telegramSendMessage(chatId, text, opts = {}) {
@@ -1705,6 +1710,7 @@ async function handleMessage(update, ctx = {}) {
 
 export async function handleUpdate(update, ctx = {}) {
   const c = withCtx(ctx);
+  logIncomingUpdate(update, c);
   if (update?.callback_query) return handleCallback(update.callback_query, c);
   return handleMessage(update, c);
 }

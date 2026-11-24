@@ -495,6 +495,14 @@ async function main() {
     }
   }
 
+  // 7. Revisar la conversación del bot y dejar señales en el inbox (no fatal)
+  if (!DRY_RUN) {
+    const reviewRes = run('scripts/telegram-log-review.mjs', ['--auto']);
+    if (!reviewRes.ok) {
+      console.warn('⚠ Revisor de conversación de Telegram falló (no fatal).');
+    }
+  }
+
   // Guardar estado de ejecución
   const qFinal = loadQueue();
   const state = {

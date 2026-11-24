@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isMainModule } from '../lib/is-main-module.mjs';
 import { loadRelevanceCache } from '../lib/anki-relevance.mjs';
+import { logTelegramEvent } from '../lib/telegram-log.mjs';
 
 const INBOX_RE = /^- \[ \] (?<stamp>[^\n]*?) — ANKI \(fuente del perfil\):(?: "(?<text>.*?)")?(?: ·[^\n]*?)? — baraja "(?<deck>.*)" \(#(?<id>\d+)\)/;
 const TARGET_RE = /\b(?:proyecto|project|logro|achievement|métrica|metric|proof point)\b/i;
@@ -113,9 +114,10 @@ export function buildAnkiKeyboard(proposals) {
   return { inline_keyboard };
 }
 
-export function telegramSendMessage({ chatId, text, replyMarkup }) {
+export function telegramSendMessage({ chatId, text, replyMarkup, root }) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token || !chatId) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID');
+  const logRoot = root ?? process.env.CAREER_OPS_ROOT ?? process.cwd();
   const body = { chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: false };
   if (replyMarkup) body.reply_markup = replyMarkup;
   const payload = JSON.stringify(body);
@@ -140,8 +142,14 @@ export function telegramSendMessage({ chatId, text, replyMarkup }) {
   `;
   try {
     execFileSync(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe', timeout: 30_000 });
+    logTelegramEvent({
+      dir: 'out', kind: 'sendMessage', source: 'notify-anki', chatId, text, ok: true,
+    }, logRoot);
     return { ok: true };
   } catch (e) {
+    logTelegramEvent({
+      dir: 'out', kind: 'sendMessage', source: 'notify-anki', chatId, text, ok: false, error: e.message,
+    }, logRoot);
     return { ok: false, error: e.message };
   }
 }
@@ -203,7 +211,7 @@ export async function runNotifyAnki(opts = {}) {
     const send = opts.sender ?? telegramSendMessage;
     let res;
     try {
-      res = await send({ chatId: opts.chatId ?? process.env.TELEGRAM_CHAT_ID, text, replyMarkup: keyboard });
+      res = await send({ chatId: opts.chatId ?? process.env.TELEGRAM_CHAT_ID, text, replyMarkup: keyboard, root });
     } catch (e) {
       res = { ok: false, error: e.message };
     }
