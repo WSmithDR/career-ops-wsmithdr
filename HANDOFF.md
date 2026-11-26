@@ -900,4 +900,23 @@ Dos worktrees más (`wt/tg-callbacks`, `wt/notifiers`), integrados y verificados
 2. **Revisar formato/calidad** del JSON LLM; ajustar prompt o truncados si hace falta. Considerar cachear por `hash+reason` para no repetir llamadas.
 3. **Commitear** el cambio LLM (`scripts/telegram-bot.mjs`, y este HANDOFF si se actualiza) y push (lo hace el usuario). Rama sigue ahead de `origin/main`.
 4. **Anki en standby** (cuota/propuestas sin decisión del usuario) — no tocar sin decisión.
-5. **Opcional**: agregar test unitario para `parseLlmRebuttal`/`shouldAnalyzeRebuttalWithLlm` y para el path degradado con `callOpenRouter` inyectado/falso.
+5. ~~**Opcional**: agregar test unitario para `parseLlmRebuttal`/`shouldAnalyzeRebuttalWithLlm` y para el path degradado con `callOpenRouter` inyectado/falso.~~ ✅ Hecho en sesión 26.
+
+---
+
+## Estado de la sesión 26 (2026-11-26) — verificación sesión 25 + tests LLM rebuttal
+
+### Hecho
+
+- Revisado HANDOFF sesión 25, git/log/status, JSONL Telegram y flujo LLM en `scripts/telegram-bot.mjs`.
+- Cerrado pendiente opcional 5 de sesión 25: exportados `shouldAnalyzeRebuttalWithLlm`, `parseLlmRebuttal`, `analyzeRebuttalWithLlm`; añadido `ctx.callOpenRouter` para inyección en tests.
+- Tests nuevos en `tests/telegram-bot-inline.test.mjs`: trigger (prosa/keyword vs quick), parseo JSON estricto + bounds, degradación segura ante error del provider (mantiene citas/evidencia, muestra aviso).
+- Verificación: `node --check scripts/telegram-bot.mjs` OK; `node --test tests/telegram-bot-inline.test.mjs` **18/18 PASS**; 4 suites Telegram (`inline`, `apply-assist`, `anki-followups`, `telegram-log`) **42/42 PASS**; `node scripts/check-syntax.mjs` **2240 OK**.
+- Bot: `career-ops-telegram-bot.service` activo (PID 24785). `data/automation/telegram-bot.log` muestra errores de poll recientes (`EAI_AGAIN`/vacíos); el servicio sigue corriendo.
+
+### Pendiente (sesión nueva)
+
+1. **Probar en vivo el análisis LLM**: en Telegram, `💬 ¿Por qué no?` sobre oferta con reporte + motivo en prosa; validar `🧠 Analizando…`, bloque LLM, botones, y degradación sin clave/cuota. Luego `tail data/automation/telegram-conversations.jsonl` + `scripts/telegram-bot-start.sh logs`.
+2. **Calidad/formato LLM**: ajustar prompt/truncados si el JSON sale pobre; considerar cache por `hash+reason`.
+3. **Commitear** cambios sesión 25+26 (`scripts/telegram-bot.mjs`, `tests/telegram-bot-inline.test.mjs`, `HANDOFF.md`) y push (lo hace el usuario). Rama ahead de `origin/main`.
+4. **Anki en standby** (cuota/propuestas sin decisión del usuario) — no tocar sin decisión.

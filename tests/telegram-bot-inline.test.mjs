@@ -378,3 +378,33 @@ test('rebuttal evidence body is markdown-safe and send failures are surfaced', a
   assert.ok(!prompt.text.includes('**'), 'evidencia must not embed unbalanced markdown bold markers');
   assert.equal(prompt.opts.reply_to_message_id, 55);
 });
+
+test('shouldAnalyzeRebuttalWithLlm triggers for prose and explicit analysis, not quick reasons', () => {
+  assert.equal(bot.shouldAnalyzeRebuttalWithLlm('salary', 'quick'), false);
+  assert.equal(bot.shouldAnalyzeRebuttalWithLlm('no me convence el fit porque piden Go', 'prose'), true);
+  assert.equal(bot.shouldAnalyzeRebuttalWithLlm('explica los requisitos', 'quick'), true);
+});
+
+test('parseLlmRebuttal extracts strict JSON and bounds fields', () => {
+  const raw = '```json\n{"verdict":"disagree","summary":"Buen fit","requirements":[{"requirement":"Go","status":"missing","evidence":"cv.md no menciona Go"}],"user_point":"El stack es parcialmente distinto"}\n```';
+  const parsed = bot.parseLlmRebuttal(raw);
+  assert.equal(parsed.verdict, 'disagree');
+  assert.equal(parsed.requirements[0].status, 'missing');
+  assert.equal(parsed.userPoint, 'El stack es parcialmente distinto');
+  assert.equal(bot.parseLlmRebuttal('not json'), null);
+});
+
+test('rebuttal LLM analysis degrades safely when provider errors', async () => {
+  resetState();
+  const api = makeApi();
+  const ctx = makeCtx(api);
+  ctx.callOpenRouter = async () => { throw new Error('quota exceeded'); };
+  await bot.handleUpdate(callback(`w:${offers[0].hash}`, 'cb-w-llm', CHAT, 55), ctx);
+  await bot.handleUpdate({ message: { chat: { id: CHAT }, text: 'no me convence el fit porque piden angular' } }, ctx);
+  const prompt = api.calls.find((c) => c.method === 'sendMessage' && c.text.includes('Evidencia para revisar tu descarte'));
+  assert.ok(prompt);
+  assert.match(prompt.text, /Análisis LLM no disponible/);
+  assert.match(prompt.text, /Citas literales/);
+  const llmPing = api.calls.find((c) => c.method === 'sendMessage' && c.text.includes('Analizando requisitos'));
+  assert.ok(llmPing);
+});

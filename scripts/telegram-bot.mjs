@@ -95,6 +95,7 @@ function withCtx(ctx = {}) {
     now: ctx.now || new Date(),
     root: ctx.root || DEFAULT_ROOT,
     chatId: ctx.chatId ?? CHAT_ID,
+    callOpenRouter: ctx.callOpenRouter,
   };
 }
 
@@ -917,7 +918,7 @@ const REBUTTAL_VERDICT_TAG = {
   nuanced: '⚖️ Matizado',
 };
 
-function shouldAnalyzeRebuttalWithLlm(reason, source) {
+export function shouldAnalyzeRebuttalWithLlm(reason, source) {
   if (source === 'prose') return true;
   if (QUICK_REASONS.has(String(reason || '').toLowerCase())) return false;
   return LLM_REBUTTAL_KEYWORDS.test(String(reason || ''));
@@ -953,7 +954,7 @@ function buildRebuttalPrompt(offer, info, reason, evidence, root = DEFAULT_ROOT)
   return { system, user };
 }
 
-function parseLlmRebuttal(raw) {
+export function parseLlmRebuttal(raw) {
   const text = String(raw || '').trim();
   const candidates = [text];
   const m = text.match(/\{[\s\S]*\}/);
@@ -979,13 +980,14 @@ function parseLlmRebuttal(raw) {
   return null;
 }
 
-async function analyzeRebuttalWithLlm(offer, info, reason, evidence, ctx) {
+export async function analyzeRebuttalWithLlm(offer, info, reason, evidence, ctx) {
   const root = ctx?.root || DEFAULT_ROOT;
-  if (!loadClassifierEnv() && !process.env.OPENROUTER_API_KEY) return { error: 'OPENROUTER_API_KEY no configurada' };
+  const caller = ctx?.callOpenRouter || callOpenRouter;
+  if (!ctx?.callOpenRouter && !loadClassifierEnv() && !process.env.OPENROUTER_API_KEY) return { error: 'OPENROUTER_API_KEY no configurada' };
   const { system, user } = buildRebuttalPrompt(offer, info, reason, evidence, root);
   const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout ${REBUTTAL_LLM_TIMEOUT_MS / 1000}s`)), REBUTTAL_LLM_TIMEOUT_MS));
   try {
-    const { content } = await Promise.race([callOpenRouter(system, user), timeout]);
+    const { content } = await Promise.race([caller(system, user), timeout]);
     const parsed = parseLlmRebuttal(content);
     if (!parsed) return { error: 'respuesta LLM no parseable' };
     return { analysis: parsed };
