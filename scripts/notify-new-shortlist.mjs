@@ -22,8 +22,9 @@
 import { readFileSync, existsSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { offerHash, encodeCallback } from '../scripts/telegram-bot.mjs';
+import { offerHash, encodeCallback } from './telegram-bot.mjs';
 import { logTelegramEvent } from '../lib/telegram-log.mjs';
+import { getTrace } from './offer-trace.mjs';
 
 const DATA_ROOT = process.env.CAREER_OPS_ROOT || process.cwd();
 const SHORTLIST = join(DATA_ROOT, 'data', 'shortlist.md');
@@ -113,6 +114,9 @@ function parseShortlist(text) {
       counter++;
       const offer = { id: counter, company, role, context, url };
       offer.hash = offerHash(offer);
+      // Skip offers marked as low-fit/discarded via traces
+      const tr = getTrace(offer.hash, DATA_ROOT);
+      if (tr && (tr.state === 'prefiltered_low' || tr.state === 'discarded_reason')) continue;
       sections[current].push(offer);
     }
   }

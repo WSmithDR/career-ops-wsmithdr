@@ -733,6 +733,7 @@ export async function prepareOffer(offer, options = {}) {
 
   await c.run('set-status.mjs', ['--report', found.num, 'Evaluated', '--note',
     `telegram-draft: ${full ? 'prepared' : 'cv-prepared'} ${day} report=${found.num} status=draft-only`], c);
+  try { if (offer?.hash) setOfferTrace(offer.hash, { state: 'ag_done', url: offer.url, company: offer.company, role: offer.role, reason: 'telegram-prepared', reportNum: found.num }, c.root); } catch (e) { err(`offer-trace: ${e.message}`); }
   return {
     state: 'prepared', reportNum: found.num, files: verified.files, error: '',
     details: {
@@ -1343,8 +1344,10 @@ async function cmdSkip(chatId, id, text = '', ctx = {}) {
     ? ['--report', found.num, 'Discarded', '--note', `Via Telegram /skip ${id}`]
     : [offer.company, 'Discarded', '--note', `Via Telegram /skip ${id}`];
   const res = await c.run('set-status.mjs', args, c);
-  if (res?.ok) await c.api.sendMessage(chatId, `⏭️ *${offer.company} — ${offer.role}*\nEstado: Discarded (vía Telegram)`);
-  else await c.api.sendMessage(chatId, `❌ set-status falló: ${res?.error || firstLine(res?.output)}`);
+  if (res?.ok) {
+    try { setOfferTrace(offer.hash, { state: 'discarded_reason', url: offer.url, company: offer.company, role: offer.role, reason: 'skipped-via-telegram', reportNum: found.num || null }, c.root); } catch (e) { err(`offer-trace: ${e.message}`); }
+    await c.api.sendMessage(chatId, `⏭️ *${offer.company} — ${offer.role}*\nEstado: Discarded (vía Telegram)`);
+  } else await c.api.sendMessage(chatId, `❌ set-status falló: ${res?.error || firstLine(res?.output)}`);
 }
 
 async function cmdSent(chatId, id, text = '', ctx = {}) {
@@ -2197,6 +2200,8 @@ async function main() {
     err('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID.');
     process.exit(1);
   }
+  // Auto-repair legacy/oversized selection state (never blocks bot start)
+  try { migrateTelegramSelection(); } catch (e) { err(`migrateTelegramSelection: ${e.message}`); }
 
   const ctx = withCtx();
   let offset = loadOffset();
@@ -2212,7 +2217,7 @@ async function main() {
     try {
       offset = await pollOnce(offset, ctx);
     } catch (e) {
-      err('Error en poll:', e.message);
+      err('Error en poll:',e.message);
       await new Promise((r) => setTimeout(r, 5000));
     }
     await new Promise((r) => setTimeout(r, POLL_MS));

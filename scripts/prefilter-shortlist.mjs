@@ -16,8 +16,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { getCareerOpsRoot } from '../path-resolver.mjs';
-import { parseShortlist, findReportForOffer } from './telegram-bot.mjs';
+import { parseShortlist, findReportForOffer, offerHash } from './telegram-bot.mjs';
 import { extractJdSkills, classifySkillGaps } from '../jd-skill-gap.mjs';
+import { setTrace } from './offer-trace.mjs';
 
 const ROOT = getCareerOpsRoot();
 const args = process.argv.slice(2);
@@ -202,6 +203,16 @@ async function main() {
       existing: classified.existing, supported: classified.supportedByResume, gaps: gapDetails,
     };
     row.reading = fitReading(row);
+    // Trace: record outcome to avoid re-presenting bad fits as "Worth a look" detail
+    if (row.jdSource === 'closed' || (row.jdChars === 0 && !row.report)) {
+      setTrace(row.hash, { state: 'no_jd', url: row.url, company: row.company, role: row.role, reason: row.jdSource, reportNum: row.report || null }, ROOT);
+    } else if (row.reading.startsWith('sin JD legible') || row.jdChars < 200) {
+      setTrace(row.hash, { state: 'no_jd', url: row.url, company: row.company, role: row.role, reason: 'jd-short', reportNum: row.report || null }, ROOT);
+    } else if (row.gaps.length >= 4 && !row.gaps.some(g => g.anki?.found)) {
+      setTrace(row.hash, { state: 'prefiltered_low', url: row.url, company: row.company, role: row.role, reason: `${row.gaps.length} gaps sin evidencia Anki`, reportNum: row.report || null }, ROOT);
+    } else {
+      setTrace(row.hash, { state: 'ag_pending', url: row.url, company: row.company, role: row.role, reason: row.reading.slice(0, 180), reportNum: row.report || null }, ROOT);
+    }
     results.push(row);
   }
 
