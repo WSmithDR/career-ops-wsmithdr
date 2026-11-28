@@ -1398,17 +1398,29 @@ async function cmdNotSent(chatId, id, text = '', ctx = {}) {
 
 async function cmdList(chatId, id, text = '', ctx = {}) {
   const c = withCtx(ctx);
-  const offers = parseShortlist(c.root);
-  if (offers.length === 0) {
-    await c.api.sendMessage(chatId, '📋 El shortlist está vacío.');
+  const all = parseShortlist(c.root);
+  const visible = all.filter(o => !o._traceHidden);
+  const hiddenLow = all.filter(o => o._traceHidden);
+  if (visible.length === 0) {
+    await c.api.sendMessage(chatId, hiddenLow.length
+      ? '📋 No hay ofertas “presentables” ahora (resto marcadas BAJO/descartadas en trazas). Revisa gaps en `data/skill-gaps.md` o ejecuta prefilter de nuevo.'
+      : '📋 El shortlist está vacío.');
     return;
   }
   const lines = [];
-  for (const o of offers.slice(0, 10)) lines.push(await formatOfferLine(o, c));
-  const extra = offers.length > 10 ? `\n…y ${offers.length - 10} más.` : '';
+  let noJdCount = 0;
+  for (const o of visible.slice(0, 10)) {
+    if (o._traceNoJd) noJdCount++;
+    lines.push(await formatOfferLine(o, c));
+  }
+  const extra = visible.length > 10 ? `\n…y ${visible.length - 10} más.` : '';
+  const noteParts = [`📋 *Shortlist (presentables, máx 10)*`];
+  if (hiddenLow.length) noteParts.push(`BAJO/descartadas ocultas: ${hiddenLow.length} (solo gaps en ` + '`data/skill-gaps.md`' + `).`);
+  if (noJdCount) noteParts.push(`Sin JD legible (ver arriba): ${noJdCount}. Consigue JD antes de evaluar A-G.`);
+  noteParts.push('Regla: sin `CAREER_OPS_EVAL_LLM` real, no pido A-G confiable; usar prefilter/gaps como guía.');
   const state = loadSelection(c.root);
-  const sent = await c.api.sendMessage(chatId, `📋 *Shortlist (primeras 10)*:\n\n${lines.join('\n\n')}${extra}`, {
-    reply_markup: buildSelectionKeyboard(state, offers),
+  const sent = await c.api.sendMessage(chatId, `${noteParts.join('\n')}\n\n${lines.join('\n\n')}${extra}`, {
+    reply_markup: buildSelectionKeyboard(state, visible),
   });
   const mid = messageIdFrom(sent);
   if (mid !== null) saveSelection({ ...state, chatId: String(chatId), messageId: mid }, c.root, isoDate(c));
