@@ -50,7 +50,7 @@ function shortlistSection() {
 
 function gapsSection() {
   const txt = readSafe(join(ROOT, 'data', 'skill-gaps.md'));
-  if (!txt) return '🧠 Gaps: sin prefilter aún. Ejecuta `node scripts/prefilter-shortlist.mjs --check-anki`.';
+  if (!txt) return '🧠 Gaps: sin prefilter aún (lo ejecuta auto-run paso 6).';
   const rows = [...txt.matchAll(/^\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|/gm)]
     .map(m => ({ p: m[1], gap: m[2].trim(), count: m[3], anki: m[4].trim(), action: m[5].trim() }))
     .slice(0, 8);
@@ -63,7 +63,7 @@ function prefilterSection() {
   const offers = txt.match(/Offers analyzed: (\d+)/);
   const anki = txt.match(/^Anki:\s*(.+)$/m);
   if (!offers) return '🔎 Prefilter: sin corrida reciente.';
-  return `🔎 Prefilter: ${offers[1]} ofertas analizadas · Anki ${anki ? anki[1].trim() : 'n/d'}`;
+  return `🔎 Prefilter: ${offers[1]} ofertas analizadas · Anki ${anki ? anki[1].trim() : 'n/d'}. BAJO → solo gaps; BUENO/MIXTO → evaluar A-G si JD legible.`;
 }
 
 function queueSection() {

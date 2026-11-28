@@ -26,6 +26,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { getTrace } from './offer-trace.mjs';
+import { offerHash } from './telegram-bot.mjs';
 
 const DATA_ROOT = process.env.CAREER_OPS_ROOT || process.cwd();
 const QUEUE_FILE = join(DATA_ROOT, 'data', 'auto-queue.json');
@@ -439,13 +441,22 @@ async function main() {
       if (m) pendingUrls.push(m[1].trim());
     }
 
-    let evaluated = 0;
+    let evaluated = 0, skippedTrace = 0;
     const q = loadQueue();
     const queuedKeys = new Set([...q.pending, ...q.failed, ...q.deadLetter].map((t) => t.dedupeKey));
     for (const url of pendingUrls) {
       if (evaluated >= LIMIT) break;
       const key = `evaluate:${normalizeUrl(url)}`;
       if (queuedKeys.has(key) || reportExistsForUrl(url)) continue;
+      // Skip low-fit/discarded traced offers from automatic full eval churn
+      try {
+        const h = offerHash({ company: '', role: '', url });
+        const tr = getTrace(h, DATA_ROOT);
+        if (tr && (tr.state === 'prefiltered_low' || tr.state === 'discarded_reason')) {
+          skippedTrace++;
+          continue;
+        }
+      } catch {}
       let reserved = null;
       try {
         reserved = reserveReportNum();
@@ -464,7 +475,7 @@ async function main() {
         enqueue({ action: 'evaluate', target: url, cmd: ['scripts/evaluate-url.mjs', '__RESERVE__', url] });
       }
     }
-    console.log(`\n   Evaluadas: ${evaluated} de ${pendingUrls.length} pendientes`);
+    console.log(`\n   Evaluadas: ${evaluated} de ${pendingUrls.length} pendientes${skippedTrace ? ` (saltadas por traza BAJO/descartada: ${skippedTrace})` : ''}`);
   }
 
   // 3. Mover al tracker
@@ -474,17 +485,17 @@ async function main() {
     enqueue({ action: 'merge-tracker', target: 'tracker', cmd: ['merge-tracker.mjs'] });
   }
 
-  // 4. Aprender keywords negativas
-  console.log('\n🧠 Paso 4/4: Aprendiendo keywords negativas…');
+  // 4. Aprender keywords negativas (solo si no estamos en cola exclusiva)
+  console.log('\n🧠 Paso 4/6: Aprendiendo keywords negativas…');
   run('scripts/hook-learn-negative-keywords.mjs');
 
   // 5. Procesar cola de tareas pendientes/fallidas
-  console.log('\n♻️ Paso 5/6: Procesando cola de tareas pendientes…');
+  console.log('\n♻️ Paso 5/7: Procesando cola de tareas pendientes…');
   const qRes = processQueue({ limit: QUEUE_LIMIT, maxCost: MAX_COST });
   printQueueSummary(qRes);
 
   // 6. Pre-filtro antes de presentar vacantes: JD + requisitos + gaps + Anki
-  console.log('\n🔎 Paso 6/6: Pre-filtrando shortlist (requisitos/gaps/Anki)…');
+  console.log('\n🔎 Paso 6/7: Pre-filtrando shortlist (requisitos/gaps/Anki)…');
   const prefilterArgs = ['--limit', String(process.env.CAREER_OPS_PREFILTER_LIMIT || '20')];
   if (process.env.CAREER_OPS_PREFILTER_CHECK_ANKI !== '0') prefilterArgs.push('--check-anki');
   if (process.env.CAREER_OPS_PREFILTER_ENSURE_ANKI !== '0') prefilterArgs.push('--ensure-anki');
@@ -492,7 +503,7 @@ async function main() {
   if (!prefilterRes.ok && !DRY_RUN) console.warn('⚠ Prefiltro falló (no fatal); se notificará con la info disponible.');
 
   // 7. Notificar nuevas ofertas del shortlist por Telegram (opcional, delta)
-  console.log('\n📱 Paso 7/7: Notificando shortlist por Telegram…');
+  console.log('\n📱 Paso 7/8: Notificando shortlist por Telegram…');
   if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
     const notifyRes = run('scripts/notify-new-shortlist.mjs');
     if (!notifyRes.ok && !DRY_RUN) console.warn('⚠ Notificación por Telegram falló (verifica TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID).');

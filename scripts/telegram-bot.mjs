@@ -1598,6 +1598,9 @@ async function handleAnkiCallback(data, cb, chatId, ctx) {
     if (applied.length) for (const a of applied) lines.push(`#${a.cardId}: ${a.output || '(sin salida)'}`);
     else lines.push('(ninguna)');
     await ctx.api.sendMessage(chatId, lines.join('\n'));
+    if (applied.length) {
+      try { await appendInbox(`Anki→perfil aplicado masivo (confirmado por ti): ${applied.map(a => `card ${a.cardId}→${a.target}`).join(', ')}. Re-ejecuta prefilter y reevalúa ofertas si aplica.`, ctx); } catch {}
+    }
     state.selected = [];
     state.pending = null;
     await stripTypedKeyboard(chatId, state, ctx);
