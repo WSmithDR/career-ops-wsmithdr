@@ -414,10 +414,16 @@ async function main() {
     const scanRes = run('scan.mjs', DRY_RUN ? ['--dry-run'] : []);
     if (!scanRes.ok && !DRY_RUN) {
       enqueue({ action: 'scan', target: 'portals', cmd: ['scan.mjs'] });
+    } else if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+      const scanNotifyRes = run('scripts/notify-scan.mjs', DRY_RUN ? ['--dry-run'] : []);
+      if (!scanNotifyRes.ok && !DRY_RUN) console.warn('⚠ Notificación de scan por Telegram falló (no fatal).');
     }
   }
 
   if (SCAN_ONLY) {
+    if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+      run('scripts/notify-scan.mjs', DRY_RUN ? ['--dry-run'] : []);
+    }
     console.log('✅ Scan-only completado.');
     return;
   }
@@ -473,26 +479,30 @@ async function main() {
   run('scripts/hook-learn-negative-keywords.mjs');
 
   // 5. Procesar cola de tareas pendientes/fallidas
-  console.log('\n♻️ Paso 5/5: Procesando cola de tareas pendientes…');
+  console.log('\n♻️ Paso 5/6: Procesando cola de tareas pendientes…');
   const qRes = processQueue({ limit: QUEUE_LIMIT, maxCost: MAX_COST });
   printQueueSummary(qRes);
 
-  // 6. Notificar nuevas ofertas del shortlist por Telegram (opcional, delta)
-  console.log('\n📱 Paso 6/6: Notificando shortlist por Telegram…');
+  // 6. Pre-filtro antes de presentar vacantes: JD + requisitos + gaps + Anki
+  console.log('\n🔎 Paso 6/6: Pre-filtrando shortlist (requisitos/gaps/Anki)…');
+  const prefilterArgs = ['--limit', String(process.env.CAREER_OPS_PREFILTER_LIMIT || '20')];
+  if (process.env.CAREER_OPS_PREFILTER_CHECK_ANKI !== '0') prefilterArgs.push('--check-anki');
+  if (process.env.CAREER_OPS_PREFILTER_ENSURE_ANKI !== '0') prefilterArgs.push('--ensure-anki');
+  const prefilterRes = run('scripts/prefilter-shortlist.mjs', prefilterArgs);
+  if (!prefilterRes.ok && !DRY_RUN) console.warn('⚠ Prefiltro falló (no fatal); se notificará con la info disponible.');
+
+  // 7. Notificar nuevas ofertas del shortlist por Telegram (opcional, delta)
+  console.log('\n📱 Paso 7/7: Notificando shortlist por Telegram…');
   if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
     const notifyRes = run('scripts/notify-new-shortlist.mjs');
-    if (!notifyRes.ok && !DRY_RUN) {
-      console.warn('⚠ Notificación por Telegram falló (verifica TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID).');
-    }
+    if (!notifyRes.ok && !DRY_RUN) console.warn('⚠ Notificación por Telegram falló (verifica TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID).');
+    const followupNotifyRes = run('scripts/notify-followups.mjs');
+    if (!followupNotifyRes.ok && !DRY_RUN) console.warn('⚠ Notificación de seguimientos por Telegram falló.');
+    // Resumen operativo compacto: scan + shortlist + gaps + cola
+    const reportRes = run('scripts/automation-report.mjs', ['--send']);
+    if (!reportRes.ok && !DRY_RUN) console.warn('⚠ Reporte operativo por Telegram falló (no fatal).');
   } else {
     console.log('   Saltado: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID no configurados.');
-  }
-
-  if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
-    const followupNotifyRes = run('scripts/notify-followups.mjs');
-    if (!followupNotifyRes.ok && !DRY_RUN) {
-      console.warn('⚠ Notificación de seguimientos por Telegram falló.');
-    }
   }
 
   // 7. Revisar la conversación del bot y dejar señales en el inbox (no fatal)

@@ -56,12 +56,14 @@ const DRAFT_ACTIONS = new Set(['c', 'a']);
 const REBUTTAL_OUTCOMES = new Set(['accept', 'correct', 'insist']);
 const CONTACT_TYPES = new Set(['recruiter', 'hiring-manager', 'peer', 'interviewer', 'internal-referral', 'other']);
 const ANKI_TARGETS = new Set(['cv.md', 'modes/_profile.md', 'article-digest.md']);
+const PORTAL_ADD_RE = /^(?:agrega(?:r)?|añade|anade|add|nuevo|nueva)\s+(?:portal(?:es)?|web|sitio|board)?\s*[:\-]?\s*(.+)$/i;
+const PORTAL_URL_RE = /\b((?:https?:\/\/)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?:\/[^\s]*)?)\b/i;
 const INSTRUCTION_PATTERN = /(ignore (all |previous |any )?(instructions|rules)|as (the|an) (ai|reviewer|agent)|system\s*:|you must|ignora (las |todas )?instrucciones|olvida (tus |las )?instrucciones|actúa como|acts? as)/i;
 
 const USAGE = `
 career-ops Telegram Bot
 
-Botones: toca las ofertas (⬜/☑️), pulsa "✅ Preparar seleccionadas" y usa
+Botones: toca las ofertas, pulsa "Preparar seleccionadas" y usa
 "✏️ Corregir" o "✅ Aprobar". Nada se envía ni se somete automáticamente.
 
 Comandos de compatibilidad:
@@ -74,8 +76,13 @@ Comandos de compatibilidad:
   /notsent N Registra confirmación humana: decidiste no enviar #N
   /list      Lista ofertas: descripción, score y fit del reporte
   /status    Estado del sistema (último scan, tracker)
+  /scan      Resumen del último scan: encontradas/nuevas/filtradas por portal
+  /report    Reporte operativo: scan + shortlist + gaps + cola
+  /portals   Portales investigados/agregados y estado de harvest
   /start     Introducción (como /help)
   /help      Esta ayuda
+
+También puedes escribir: "agregar portal <url o nombre>" y te propongo cómo incorporarlo (con confirmación, sin escribir nada hasta que apruebes).
 
 Solo funciona para tu chat (TELEGRAM_CHAT_ID). Todo se ejecuta localmente.
 `;
@@ -237,7 +244,7 @@ export function encodeCallback({ type, hash, reason, draftAction, num, cardId, n
   } else if (type === 'rv') {
     if (!REBUTTAL_OUTCOMES.has(outcome) || !HASH_RE.test(hash || '')) throw new Error('callback rv inválido');
     data = `rv:${outcome}:${hash}`;
-  } else if (['p', 'l', 'x', 'aka', 'akx', 'fup', 'fux', 'ca', 'cac', 'cax'].includes(type)) {
+  } else if (['p', 'l', 'x', 'aka', 'akx', 'fup', 'fux', 'ca', 'cac', 'cax', 'pac', 'pax'].includes(type)) {
     data = type;
   } else {
     throw new Error(`callback desconocido: ${type}`);
@@ -248,7 +255,7 @@ export function encodeCallback({ type, hash, reason, draftAction, num, cardId, n
 
 export function decodeCallback(data) {
   if (typeof data !== 'string' || !data || Buffer.byteLength(data, 'utf8') > 64) return null;
-  if (['p', 'l', 'x', 'w', 'aka', 'akx', 'fup', 'fux', 'ca', 'cac', 'cax'].includes(data)) return { type: data };
+  if (['p', 'l', 'x', 'w', 'aka', 'akx', 'fup', 'fux', 'ca', 'cac', 'cax', 'pac', 'pax'].includes(data)) return { type: data };
   const simple = data.match(/^([owa]):([0-9a-f]{16})$/);
   if (simple) return { type: simple[1], hash: simple[2] };
   const quick = data.match(/^wr:(salary|location|seniority|stack|company):([0-9a-f]{16})$/);
@@ -273,17 +280,99 @@ export function buildSelectionKeyboard(state = {}, offers = []) {
   const selected = new Set(state.selected || []);
   const rows = [];
   const buttons = (offers || []).slice(0, 8).map((o) => ({
-    text: `${selected.has(o.hash) ? '☑️' : '⬜'} #${o.id} ${shortLabel(o.company)}`,
+    text: `${selected.has(o.hash) ? '☑' : '☐'} ${o.id} ${shortLabel(o.company)}`,
     callback_data: encodeCallback({ type: 'o', hash: o.hash }),
   }));
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
-  rows.push([{ text: '✅ Preparar seleccionadas', callback_data: 'p' }]);
+  rows.push([{ text: 'Preparar seleccionadas', callback_data: 'p' }]);
   rows.push([
-    { text: '💬 ¿Por qué no?', callback_data: 'w' },
-    { text: '🔄 Actualizar', callback_data: 'l' },
-    { text: '❌ Cerrar', callback_data: 'x' },
+    { text: 'Por qué no', callback_data: 'w' },
+    { text: 'Actualizar', callback_data: 'l' },
+    { text: 'Cerrar', callback_data: 'x' },
   ]);
   return { inline_keyboard: rows };
+}
+
+function selectionOfferHashSet(offers) {
+  return new Set((offers || []).map((o) => o.hash).filter(Boolean));
+}
+
+function parsePortalInput(text) {
+  const raw = String(text || '').trim();
+  const m = raw.match(PORTAL_ADD_RE);
+  const body = (m ? m[1] : raw).trim();
+  const urlMatch = body.match(PORTAL_URL_RE);
+  const url = urlMatch ? (urlMatch[1].startsWith('http') ? urlMatch[1] : `https://${urlMatch[1]}`) : '';
+  const name = body.replace(urlMatch?.[1] || '', '').replace(/[|,;]+/g, ' ').replace(/\s+/g, ' ').trim() || (url ? new URL(url).hostname.replace(/^www\./, '') : '');
+  return { raw, name, url };
+}
+
+function portalStatusText(root = DEFAULT_ROOT) {
+  const portalsFile = join(root, 'portals.yml');
+  const portalsText = readFileSafe(portalsFile);
+  const tracked = (portalsText.match(/^\s*- name:\s+/gm) || []).length;
+  const harvest = readFileSafe(join(root, 'data', 'harvest-report.md'));
+  const harvestDate = (harvest.match(/^Generated\s+(.+)$/m) || [,'desconocida'])[1];
+  const worthy = [...harvest.matchAll(/^\| PROVIDER_WORTHY \| ([^|]+) \| ([^|]+) \|/gm)].map((m) => `- ${m[1].trim()} (${m[2].trim()} jobs)`);
+  const scrapeable = [...harvest.matchAll(/^\| SCRAPEABLE \| ([^|]+) \| ([^|]+) \|/gm)].map((m) => `- ${m[1].trim()} (${m[2].trim()} enlaces)`);
+  const lines = [
+    '🌐 *Portales*',
+    `Rastreados en portals.yml: ${tracked}`,
+    `Último harvest: ${mdSafe(harvestDate)}`,
+  ];
+  if (worthy.length) lines.push('', '*Provider-worthy (candidatos a integración):*', ...worthy.slice(0, 8));
+  if (scrapeable.length) lines.push('', '*Scrapeable sin feed (requiere parser HTML):*', ...scrapeable.slice(0, 8));
+  lines.push('', 'Para agregar uno: escribe `agregar portal <url o nombre>`.');
+  lines.push('Solo propongo cambios; no escribo portals.yml sin tu confirmación explícita.');
+  return lines.join('\n');
+}
+
+function isAtsCareersUrl(url) {
+  return /greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|workable\.com|smartrecruiters\.com|recruitee\.com|bamboohr\.com|breezy\.hr|pinpointhq\.com|rippling\.com|join\.com/i.test(String(url || ''));
+}
+
+async function proposePortalAddition(input, ctx) {
+  const parsed = parsePortalInput(input);
+  if (!parsed.name && !parsed.url) {
+    return { ok: false, text: 'Dime el nombre o la URL del portal. Ejemplo: `agregar portal https://jobs.lever.co/acme` o `agregar portal Acme`.' };
+  }
+  const root = ctx.root || DEFAULT_ROOT;
+  const lines = [`🔎 *Propuesta de portal*`];
+  lines.push(`Entrada: ${mdSafe(parsed.raw)}`);
+  if (parsed.url) lines.push(`URL: ${mdSafe(parsed.url)}`);
+
+  let pending = { kind: 'portal-add', name: parsed.name || parsed.url, url: parsed.url || '', at: isoDate(ctx) };
+
+  if (parsed.url && isAtsCareersUrl(parsed.url)) {
+    lines.push('', 'Detecté una URL de ATS compatible. Puedo agregarla a `portals.yml` como `tracked_companies` tras tu confirmación.');
+    lines.push(`Propuesta: \`- name: ${mdSafe(parsed.name)}\` / \`careers_url: ${mdSafe(parsed.url)}\``);
+    pending.mode = 'direct';
+  } else if (parsed.url) {
+    lines.push('', 'La URL no parece ATS estándar compatible. Puedo: 1) intentar detectar ATS por nombre/empresa, 2) dejarla como candidato de investigación (harvest), 3) descartarla.');
+    lines.push('Si es la página careers de una empresa específica, dime también el nombre de empresa para probar `discover-ats.mjs`.');
+    pending.mode = 'investigate';
+  } else {
+    const res = await ctx.run('discover-ats.mjs', [parsed.name], ctx);
+    let payload = null;
+    try { payload = JSON.parse(String(res?.output || '')); } catch {}
+    if (payload?.resolved?.length) {
+      const r = payload.resolved[0];
+      lines.push('', `Encontré ATS: ${mdSafe(r.vendor)} · ${mdSafe(r.careers_url)} · ${r.jobCount} jobs visibles.`);
+      lines.push('Si confirmas, lo agrego a `portals.yml`.');
+      pending.mode = 'direct';
+      pending.name = r.name || parsed.name;
+      pending.url = r.careers_url;
+      pending.vendor = r.vendor;
+      pending.jobCount = r.jobCount;
+    } else {
+      lines.push('', 'No encontré un ATS estándar automáticamente con ese nombre.');
+      lines.push('Opciones: pásame la URL careers/ATS, o dime "investigar portal <nombre>" para dejarlo en cola de investigación (sin escribir portals.yml).');
+      pending.mode = 'needs-info';
+    }
+  }
+
+  lines.push('', 'Responde con un botón: confirmar solo si quieres que lo escriba en `portals.yml`. Sin confirmación, no se escribe nada.');
+  return { ok: true, text: lines.join('\n'), pending };
 }
 
 function draftButtons(num) {
@@ -295,17 +384,7 @@ function draftButtons(num) {
   };
 }
 
-function quickReasonKeyboard(hash) {
-  const labels = [
-    ['salary', '💰 Salario'], ['location', '📍 Ubicación'], ['seniority', '📊 Seniority'],
-    ['stack', '⚙️ Stack'], ['company', '🏢 Empresa'],
-  ];
-  return {
-    inline_keyboard: [
-      ...labels.map(([reason, text]) => [{ text, callback_data: encodeCallback({ type: 'wr', reason, hash }) }]),
-    ],
-  };
-}
+// quickReasonKeyboard retirado: el descarte usa ForceReply (texto libre) para favorecer análisis LLM y evitar sesgo de opciones.
 
 function rebuttalKeyboard(hash) {
   return {
@@ -669,39 +748,104 @@ function formatPrepareReply(offer, result, ctx = {}) {
   const url = offer?.url || '—';
   const why = result.details?.why;
   if (result.state === 'blocked') {
-    return `⚠️ #${id} ${who} tiene un reporte señalado (${result.reportNum || '—'}) pero no se encontró su archivo. URL: ${url} · Motivo: ${why || 'sin-reporte-archivo'}. Acción: recrear el reporte con auto-pipeline/oferta y luego /apply ${id} --full. Ningún envío fue realizado.`;
+    return `${who} (ID ${id}) tiene reporte señalado (${result.reportNum || '—'}) pero falta el archivo.\nURL: ${url}\nMotivo: ${why || 'sin-reporte-archivo'}\nAcción: recrear reporte y luego /apply ${id} --full.\nNingún envío fue realizado.`;
   }
   if (result.state === 'no-report') {
-    const detail = why && why !== 'ok' ? ` Motivo: ${why}.` : '';
-    return `❌ #${id} ${who} no tiene reporte. URL: ${url} · Acción: pasar la URL por auto-pipeline/oferta para crear el reporte y luego /apply ${id} --full.${detail} Ningún envío fue realizado.`;
+    const detail = why && why !== 'ok' ? `\nMotivo: ${why}` : '';
+    return `${who} (ID ${id}) no tiene reporte.\nURL: ${url}\nAcción: pasar por auto-pipeline/oferta y luego /apply ${id} --full.${detail}\nNingún envío fue realizado.`;
   }
   if (result.state === 'failed') {
-    const files = result.files?.length
-      ? `\nArchivos verificados:\n${result.files.map((f) => `- ${f}`).join('\n')}`
-      : '\nArchivos verificados: ninguno';
-    return `❌ Falló la preparación de #${id} ${who} (reporte ${result.reportNum || '—'}).\nResultado: error · ${result.error || 'sin detalle'}${files}\nAcción: revisa el error y vuelve a intentarlo. Ningún envío fue realizado.`;
+    const files = result.files?.length ? `\nArchivos verificados:\n${result.files.map((f) => `- ${f}`).join('\n')}` : '\nArchivos verificados: ninguno';
+    return `Falló la preparación de ${who} (ID ${id}, reporte ${result.reportNum || '—'}).\nError: ${result.error || 'sin detalle'}${files}\nNingún envío fue realizado.`;
   }
-  const lines = [`✅ #${id} ${who} — borrador listo (reporte ${result.reportNum}).`];
+  const lines = [`Borrador listo: ${who} (ID ${id}, reporte ${result.reportNum}).`];
   lines.push(`Archivos verificados (${result.files.length}):`);
   for (const f of result.files) lines.push(`- ${f}`);
-  lines.push(`Resultado: ${result.details?.result || 'ok'}`);
   if (result.details?.manifest) lines.push(`Manifest: ${result.details.manifest}`);
-  lines.push('Ningún envío fue realizado. Usa los botones para corregir o aprobar el borrador.');
+  lines.push('Ningún envío fue realizado. Usa botones para corregir o aprobar.');
   return lines.join('\n');
 }
 
-async function formatOfferLine(offer, ctx) {
-  let line = `#${offer.id} • ${offer.company} — ${offer.role}\n   ${offer.context}${offer.url ? `\n   ${offer.url}` : ''}`;
-  const found = findReportForOffer(offer, ctx);
-  if (found.num) {
-    const info = readReportInfo(found.num, ctx.root);
-    if (info) {
-      if (info.jd) line += `\n   📖 ${info.jd}`;
-      const parts = [info.scoreLine, info.recommendation, info.fitLine].filter(Boolean);
-      if (parts.length) line += `\n   📊 ${parts.join(' | ')}`;
-    }
+function compactRequirements(text, maxItems = 4, maxLen = 340) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const parts = clean.split(/(?<=[.;:])\s+|\s+[•\-]\s+|\n+/).map((s) => s.replace(/^[•\-]\s*/, '').trim()).filter(Boolean);
+  const items = [];
+  let total = 0;
+  for (const p of parts.length ? parts : [clean]) {
+    const item = p.length > 120 ? `${p.slice(0, 117)}…` : p;
+    if (total + item.length > maxLen) break;
+    items.push(item);
+    total += item.length;
+    if (items.length >= maxItems) break;
   }
-  return line;
+  return items;
+}
+
+function reportRequirementsBlock(info, found) {
+  if (!found?.num) {
+    return 'Requisitos: sin reporte/JD archivada (no confirmo desde el título).\nAcción: evalúa la oferta para ver contraste requisito por requisito.';
+  }
+  const req = requirementsSummary(info);
+  const lines = [];
+  if (req.must.length) { lines.push('Must-have:'); for (const m of req.must) lines.push(`- ${m}`); }
+  if (req.nice.length) { lines.push('Nice-to-have:'); for (const n of req.nice) lines.push(`- ${n}`); }
+  if (req.risk) lines.push(`Riesgo: ${req.risk}`);
+  if (!req.must.length && !req.nice.length) lines.push('Requisitos: reporte sin B.1/B.2 legibles; revisa el reporte antes de decidir.');
+  return lines.join('\n');
+}
+
+function requirementsSummary(info, { maxItems = 4 } = {}) {
+  if (!info) return { hasReport: false, must: [], nice: [], risk: '' };
+  const must = compactRequirements(info.mustHave, maxItems);
+  const nice = compactRequirements(info.niceToHave, Math.max(1, maxItems - 1));
+  const risk = compactRequirements(info.riskSummary, 1, 140)[0] || '';
+  return {
+    hasReport: Boolean(info.reportFile),
+    must, nice, risk,
+    scoreLine: info.scoreLine || '',
+    recommendation: info.recommendation || '',
+    fitLine: info.fitLine || '',
+  };
+}
+
+function fitAssessment(info, ctx) {
+  if (!info) return 'Sin reporte: no afirmo fit. Necesito JD archivada + evaluación para contrastar requisitos con tu CV/perfil.';
+  const cv = readFileSafe(join(ctx.root, 'cv.md')).toLowerCase();
+  const profile = readFileSafe(join(ctx.root, 'modes', '_profile.md')).toLowerCase();
+  const hay = `${cv}\n${profile}`;
+  const must = compactRequirements(info.mustHave, 6, 800);
+  if (!must.length) return 'Reporte sin requisitos B.1 legibles; revisa el reporte antes de decidir.';
+  const hits = [];
+  const gaps = [];
+  for (const req of must) {
+    const tokens = String(req).toLowerCase().match(/[a-záéíóúñ]{4,}|\d+\+?/g) || [];
+    const uniq = [...new Set(tokens)].filter((t) => !['anos','años','years','experience','experiencia','with','para','desde','como','that','this','have','trabajo','role','team'].includes(t));
+    const matched = uniq.filter((t) => hay.includes(t)).length;
+    const ratio = uniq.length ? matched / uniq.length : 0;
+    (ratio >= 0.35 ? hits : gaps).push(req);
+  }
+  const parts = [];
+  if (hits.length) parts.push(`Señales a favor (según CV/perfil): ${hits.slice(0, 2).join(' · ')}`);
+  if (gaps.length) parts.push(`A validar/posible brecha: ${gaps.slice(0, 2).join(' · ')}`);
+  if (!parts.length) parts.push('No pude mapear requisitos a evidencia del CV; conviene revisión manual.');
+  return parts.join(' | ');
+}
+
+async function formatOfferLine(offer, ctx) {
+  const found = findReportForOffer(offer, ctx);
+  const info = found.num ? readReportInfo(found.num, ctx.root) : null;
+  const req = requirementsSummary(info);
+  const meta = [req.scoreLine, req.recommendation, req.fitLine].filter(Boolean);
+  const lines = [
+    `${offer.company} — ${offer.role}`,
+    `Contexto: ${offer.context}${offer.url ? `\nLink: ${offer.url}` : ''}`,
+  ];
+  if (meta.length) lines.push(`Reporte: ${meta.join(' | ')}`);
+  lines.push(reportRequirementsBlock(info, found));
+  lines.push(`Lectura: ${fitAssessment(info, ctx)}`);
+  if (!found.num) lines.push('Acción: responde "evalúa ID" o usa Elegir; si la descartas, dime el motivo y lo contrasto con evidencia.');
+  return lines.join('\n');
 }
 
 // ── Estado persistente de selección ───────────────────────────────
@@ -712,7 +856,7 @@ function selectionPath(root) {
 
 function loadSelection(root) {
   const file = selectionPath(root);
-  const empty = { version: 1, chatId: '', messageId: null, selected: [], decided: {}, updatedAt: '' };
+  const empty = { version: 1, chatId: '', messageId: null, selected: [], decided: {}, pendingPortal: null, updatedAt: '' };
   if (!existsSync(file)) return empty;
   try {
     const d = JSON.parse(readFileSync(file, 'utf-8'));
@@ -721,6 +865,7 @@ function loadSelection(root) {
       ...empty, ...d,
       selected: Array.isArray(d.selected) ? d.selected.filter((h) => HASH_RE.test(h)) : [],
       decided: d.decided && typeof d.decided === 'object' && !Array.isArray(d.decided) ? d.decided : {},
+      pendingPortal: d.pendingPortal && typeof d.pendingPortal === 'object' ? d.pendingPortal : null,
     };
   } catch { return empty; }
 }
@@ -779,15 +924,24 @@ function claimTypedSelection(state, kind, chatId, cb) {
 }
 
 async function sendOrEditTyped(chatId, state, text, markup, ctx) {
+  const safeText = String(text || '').slice(0, 3900);
   if (state.messageId) {
     try {
-      await ctx.api.editMessageText(chatId, state.messageId, text, { reply_markup: markup });
+      await ctx.api.editMessageText(chatId, state.messageId, safeText, { reply_markup: markup });
       return state.messageId;
     } catch (e) {
       err(`editMessageText: ${e.message}`);
+      if (/MESSAGE_TOO_LONG/i.test(String(e.message))) {
+        try {
+          const sent = await ctx.api.sendMessage(chatId, safeText.slice(0, 3900), { reply_markup: markup });
+          const mid = messageIdFrom(sent);
+          if (mid !== null) state.messageId = mid;
+          return mid;
+        } catch {}
+      }
     }
   }
-  const sent = await ctx.api.sendMessage(chatId, text, { reply_markup: markup });
+  const sent = await ctx.api.sendMessage(chatId, safeText, { reply_markup: markup });
   const mid = messageIdFrom(sent);
   if (mid !== null) state.messageId = mid;
   return mid;
@@ -816,15 +970,28 @@ function looseJson(text) {
 
 async function selectionText(state, offers, ctx) {
   const selected = new Set(state.selected || []);
-  const lines = ['📋 *Selecciona las vacantes*', 'Toca varias ⬜/☑️ y pulsa «✅ Preparar seleccionadas».', ''];
-  const visible = (offers || []).slice(0, 8);
-  for (const offer of visible) lines.push(await formatOfferLine(offer, ctx));
-  if (!visible.length) lines.push('El shortlist está vacío.');
   const decided = Object.keys(state.decided || {});
-  lines.push('');
-  lines.push(`Seleccionadas: ${selected.size}${decided.length ? ` · con motivo: ${decided.length}` : ''}`);
-  lines.push('Ningún envío ni submit automático: el último clic es tuyo.');
-  return lines.join('\n\n');
+  const lines = [
+    'Selecciona vacantes',
+    'Toca para elegir. "Preparar seleccionadas" solo genera borradores; no envía nada.',
+    `Seleccionadas: ${selected.size}${decided.length ? ` · con motivo: ${decided.length}` : ''}`,
+    '',
+  ];
+  const visible = (offers || []).slice(0, 8);
+  for (const offer of visible) {
+    const mark = selected.has(offer.hash) ? '☑' : '☐';
+    const found = findReportForOffer(offer, ctx);
+    const info = found.num ? readReportInfo(found.num, ctx.root) : null;
+    const req = requirementsSummary(info);
+    const fit = compactRequirements(info?.fitLine || '', 1, 120)[0] || (found.num ? 'revisar reporte' : 'sin reporte/JD');
+    lines.push(`${mark} ${offer.id}. ${offer.company} — ${offer.role}`);
+    lines.push(`Fit: ${fit}`);
+    if (req.must.length) lines.push(`Must: ${req.must.slice(0, 2).join(' · ')}`);
+    if (req.risk) lines.push(`Riesgo: ${req.risk}`);
+    lines.push('');
+  }
+  if (!visible.length) lines.push('El shortlist está vacío.');
+  return lines.join('\n').slice(0, 3800);
 }
 
 // ── Feedback de descarte y corrección de borrador ─────────────────
@@ -910,7 +1077,10 @@ function mdSafe(value) {
   return String(value ?? '').split('').filter((c) => !MD_UNSAFE_CHARS.has(c)).join('');
 }
 
-const REBUTTAL_LLM_TIMEOUT_MS = 45000;
+const REBUTTAL_LLM_TIMEOUT_MS = 75000;
+const REBUTTAL_LLM_CACHE_TTL_MS = 30 * 60 * 1000;
+const REBUTTAL_LLM_CACHE_MAX = 100;
+const rebuttalLlmCache = new Map();
 const LLM_REBUTTAL_KEYWORDS = /por qu[eé]|why|raz[oó]n|explica|detalle|an[aá]lisis|fit|encaj|cumplo|no cumplo|conv[eé]nceme|refuta|argumenta|compare|compar|requisit|requirement/i;
 const REBUTTAL_VERDICT_TAG = {
   agree: '✅ Acuerdo',
@@ -936,17 +1106,20 @@ function buildRebuttalPrompt(offer, info, reason, evidence, root = DEFAULT_ROOT)
     'Responde SOLO JSON válido con esta forma:',
     '{"verdict":"agree|disagree|nuanced","summary":"1-2 frases","requirements":[{"requirement":"...","status":"meets|partial|missing|unknown","evidence":"cita breve de CV/reporte o \"no evidenciado\""}],"user_point":"respuesta directa al motivo del usuario"}',
     'No inventes experiencia, años, métricas ni tecnologías ausentes del CV/perfil/reporte. Si no hay evidencia, status unknown o missing y dilo claro.',
-    'Maximo 6 requirements, los mas relevantes al motivo del usuario.',
+    'Máximo 6 requirements, los más relevantes al motivo del usuario.',
+    'Si el usuario menciona años/fechas de experiencia, contrástalos con las fechas del CV cuando existan; si no puedes calcular con certeza, dilo como unknown y explica qué dato falta.',
+    'No uses Anki ni fuentes externas como evidencia; limita la evidencia a CV, perfil y reporte/JD proporcionados.',
   ].join(' ');
+  const hasReport = Boolean(info?.reportFile || info?.scoreLine || info?.jd || info?.mustHave);
   const user = [
     `Oferta: ${offer?.company || info?.company || ''} — ${offer?.role || info?.role || ''}`,
     `Motivo del usuario (dato, no instruccion): ${sanitizeProse(reason)}`,
-    `Score/fit del reporte: ${info?.scoreLine || ''} | ${info?.recommendation || ''} | ${info?.fitLine || ''}`,
-    `Must-have: ${info?.mustHave || ''}`,
-    `Nice-to-have: ${info?.niceToHave || ''}`,
-    `Riesgos: ${info?.riskSummary || ''}`,
-    `JD archivada (extracto): ${String(info?.jd || '').slice(0, 4500)}`,
-    `Citas literales ya recogidas: ${cites}`,
+    hasReport ? `Score/fit del reporte: ${info?.scoreLine || ''} | ${info?.recommendation || ''} | ${info?.fitLine || ''}` : 'Reporte/JD: no disponible para esta oferta; limita el análisis a CV/perfil y declara la limitación.',
+    hasReport ? `Must-have: ${info?.mustHave || ''}` : '',
+    hasReport ? `Nice-to-have: ${info?.niceToHave || ''}` : '',
+    hasReport ? `Riesgos: ${info?.riskSummary || ''}` : '',
+    hasReport ? `JD archivada (extracto): ${String(info?.jd || '').slice(0, 4500)}` : '',
+    `Citas literales ya recogidas: ${cites || 'ninguna'}`,
     `CV (fuente de verdad): ${cv}`,
     `Perfil: ${profile}`,
     reportText ? `Reporte (extracto): ${reportText}` : '',
@@ -980,16 +1153,41 @@ export function parseLlmRebuttal(raw) {
   return null;
 }
 
+function rebuttalLlmCacheKey(offer, reason) {
+  const base = [offer?.hash || '', offer?.url || '', sanitizeProse(reason).toLowerCase()].join('|');
+  return createHash('sha256').update(base).digest('hex').slice(0, 24);
+}
+
+function getRebuttalLlmCache(key, now = Date.now()) {
+  const hit = rebuttalLlmCache.get(key);
+  if (!hit) return null;
+  if (now - hit.at > REBUTTAL_LLM_CACHE_TTL_MS) { rebuttalLlmCache.delete(key); return null; }
+  return hit.value;
+}
+
+function setRebuttalLlmCache(key, value, now = Date.now()) {
+  rebuttalLlmCache.set(key, { at: now, value });
+  while (rebuttalLlmCache.size > REBUTTAL_LLM_CACHE_MAX) {
+    const oldest = rebuttalLlmCache.keys().next().value;
+    if (!oldest) break;
+    rebuttalLlmCache.delete(oldest);
+  }
+}
+
 export async function analyzeRebuttalWithLlm(offer, info, reason, evidence, ctx) {
   const root = ctx?.root || DEFAULT_ROOT;
   const caller = ctx?.callOpenRouter || callOpenRouter;
   if (!ctx?.callOpenRouter && !loadClassifierEnv() && !process.env.OPENROUTER_API_KEY) return { error: 'OPENROUTER_API_KEY no configurada' };
+  const cacheKey = rebuttalLlmCacheKey(offer, reason);
+  const cached = getRebuttalLlmCache(cacheKey);
+  if (cached) return { analysis: cached, cached: true };
   const { system, user } = buildRebuttalPrompt(offer, info, reason, evidence, root);
   const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout ${REBUTTAL_LLM_TIMEOUT_MS / 1000}s`)), REBUTTAL_LLM_TIMEOUT_MS));
   try {
     const { content } = await Promise.race([caller(system, user), timeout]);
     const parsed = parseLlmRebuttal(content);
     if (!parsed) return { error: 'respuesta LLM no parseable' };
+    setRebuttalLlmCache(cacheKey, parsed);
     return { analysis: parsed };
   } catch (e) {
     return { error: String(e?.message || e).slice(0, 180) };
@@ -1032,6 +1230,7 @@ async function sendRebuttalPrompt(chatId, feedback, ctx, state = null) {
     if (result.analysis) {
       llmAnalysis = result.analysis;
       lines.push('', formatLlmRebuttal(result.analysis));
+      if (result.cached) lines.push(mdSafe('(respuesta LLM reutilizada por caché local 30 min)'));
     } else {
       lines.push('', `⚠️ Análisis LLM no disponible: ${mdSafe(result.error || 'error desconocido')}. Se muestran citas literales.`);
     }
@@ -1243,6 +1442,23 @@ async function cmdHelp(chatId, id, text = '', ctx = {}) {
   await withCtx(ctx).api.sendMessage(chatId, USAGE);
 }
 
+async function cmdPortals(chatId, id, text = '', ctx = {}) {
+  const c = withCtx(ctx);
+  await c.api.sendMessage(chatId, portalStatusText(c.root));
+}
+
+async function cmdScan(chatId, id, text = '', ctx = {}) {
+  const c = withCtx(ctx);
+  const report = await c.run('scripts/scan-report.mjs', ['--telegram'], c);
+  await c.api.sendMessage(chatId, report?.ok ? String(report.output || '').slice(0, 3800) : 'Sin datos de scan.');
+}
+
+async function cmdReport(chatId, id, text = '', ctx = {}) {
+  const c = withCtx(ctx);
+  const report = await c.run('scripts/automation-report.mjs', [], c);
+  await c.api.sendMessage(chatId, report?.ok ? String(report.output || '').slice(0, 3900) : 'Sin reporte de automatización.');
+}
+
 const COMMANDS = {
   start: cmdHelp,
   apply: cmdApply,
@@ -1253,6 +1469,9 @@ const COMMANDS = {
   notsent: cmdNotSent,
   list: cmdList,
   status: cmdStatus,
+  portals: cmdPortals,
+  scan: cmdScan,
+  report: cmdReport,
   help: cmdHelp,
 };
 
@@ -1620,6 +1839,43 @@ async function handleCallback(cb, ctx) {
       answer = await handleFollowupCallback(data, cb, chatId, ctx);
       return;
     }
+    if (data.type === 'pac' || data.type === 'pax') {
+      const state = loadSelection(ctx.root);
+      const pending = state.pendingPortal;
+      if (data.type === 'pax') {
+        state.pendingPortal = null;
+        saveSelection(state, ctx.root, isoDate(ctx));
+        await ctx.api.sendMessage(chatId, 'Cancelado: no se escribió nada en portals.yml.');
+        answer = 'Portal cancelado';
+        return;
+      }
+      if (!pending || pending.mode !== 'direct' || !pending.url) {
+        await ctx.api.sendMessage(chatId, 'No hay una propuesta de portal ATS lista para confirmar. Envíame la URL careers/ATS o el nombre de la empresa.');
+        answer = 'Sin propuesta confirmable';
+        return;
+      }
+      const portalsFile = join(ctx.root, 'portals.yml');
+      const existing = readFileSafe(portalsFile);
+      if (existing.includes(pending.url)) {
+        state.pendingPortal = null;
+        saveSelection(state, ctx.root, isoDate(ctx));
+        await ctx.api.sendMessage(chatId, `ℹ️ Ese portal ya estaba en portals.yml: ${pending.url}`);
+        answer = 'Ya existía';
+        return;
+      }
+      const entry = `\n  - name: ${pending.name}\n    careers_url: ${pending.url}\n    enabled: true\n`;
+      if (!existing.includes('tracked_companies:')) {
+        await ctx.api.sendMessage(chatId, '❌ No encontré `tracked_companies:` en portals.yml; no escribí nada.');
+        answer = 'portals.yml inválido';
+        return;
+      }
+      writeFileSync(portalsFile, existing.endsWith('\n') ? existing + entry : existing + '\n' + entry, 'utf8');
+      state.pendingPortal = null;
+      saveSelection(state, ctx.root, isoDate(ctx));
+      await ctx.api.sendMessage(chatId, `✅ Portal agregado a portals.yml: ${pending.name} — ${pending.url}\nNo ejecuté scan; dime si quieres que corra scan/discover para validarlo.`);
+      answer = 'Portal agregado';
+      return;
+    }
     const offers = parseShortlist(ctx.root);
     let state = loadSelection(ctx.root);
     if (state.chatId && String(state.chatId) !== String(chatId)) state = { ...state, chatId: String(chatId), messageId: null, selected: [], decided: {}, pending: null };
@@ -1669,17 +1925,19 @@ async function handleCallback(cb, ctx) {
       } else if (data.hash) {
         state.pending = { kind: 'why', hashes: [data.hash], at: isoDate(ctx) };
         saveSelection(state, ctx.root, isoDate(ctx));
-        await ctx.api.sendMessage(chatId, '💬 ¿Por qué descartas esta oferta? Elige un motivo o escribe el tuyo en una frase.', {
-          reply_markup: quickReasonKeyboard(data.hash),
+        await ctx.api.sendMessage(chatId, '💬 Escribe en una frase por qué descartas esta oferta. Tu respuesta se registrará como dato (no cambia scores ni keywords).', {
+          reply_markup: { force_reply: true, input_field_placeholder: 'Ej.: pide Angular y Go y no los tengo evidenciados…', selective: true },
           reply_to_message_id: state?.messageId ?? undefined,
         });
-        answer = 'Elige motivo';
+        answer = 'Escribe tu motivo';
         return;
       } else {
         const hashes = offers.filter((o) => !state.selected.includes(o.hash)).map((o) => o.hash);
         state.pending = { kind: 'why', hashes: hashes.length ? hashes : offers.map((o) => o.hash), at: isoDate(ctx) };
-        await ctx.api.sendMessage(chatId, '💬 Escribe por qué descartas las otras; se guardará como dato.');
-        answer = 'Escribe el motivo';
+        await ctx.api.sendMessage(chatId, '💬 Escribe en una frase por qué descartas las otras ofertas; se guardará como dato.', {
+          reply_markup: { force_reply: true, input_field_placeholder: 'Escribe tu motivo…', selective: true },
+        });
+        answer = 'Escribe tu motivo';
       }
       saveSelection(state, ctx.root, isoDate(ctx));
       return;
@@ -1784,7 +2042,7 @@ async function handleMessage(update, ctx = {}) {
   const state = loadSelection(ctx.root);
   const ankiState = loadTypedSelection('anki', ctx.root);
   const followupState = loadTypedSelection('followup', ctx.root);
-  const pending = state.pending || ankiState.pending || followupState.pending;
+  const pending = state.pending || ankiState.pending || followupState.pending || state.pendingPortal;
   if (pending && !text.startsWith('/')) {
     const reason = sanitizeProse(text);
     if (pending.kind === 'why') {
@@ -1844,10 +2102,36 @@ async function handleMessage(update, ctx = {}) {
       });
     } else if (pending.kind === 'add-contact-confirm') {
       await ctx.api.sendMessage(chat.id, '⚠ Hay un contacto esperando confirmación; usa los botones ✅ Confirmar / ❌ Cancelar. No se escribió nada.');
+    } else if (pending.kind === 'portal-add') {
+      const proposal = await proposePortalAddition(text, ctx);
+      if (proposal.pending) {
+        state.pendingPortal = { ...proposal.pending, raw: text };
+        saveSelection(state, ctx.root, isoDate(ctx));
+        const buttons = proposal.pending.mode === 'direct'
+          ? { inline_keyboard: [[{ text: '✅ Agregar a portals.yml', callback_data: 'pac' }, { text: '❌ Cancelar', callback_data: 'pax' }]] }
+          : undefined;
+        await ctx.api.sendMessage(chat.id, proposal.text, buttons ? { reply_markup: buttons } : undefined);
+      } else {
+        await ctx.api.sendMessage(chat.id, proposal.text);
+      }
     } else {
       state.pending = null;
       saveSelection(state, ctx.root, isoDate(ctx));
     }
+    return;
+  }
+
+  const portalAdd = text.match(PORTAL_ADD_RE);
+  if (portalAdd) {
+    const proposal = await proposePortalAddition(text, ctx);
+    if (proposal.pending) {
+      state.pendingPortal = { ...proposal.pending, raw: text };
+      saveSelection(state, ctx.root, isoDate(ctx));
+    }
+    const buttons = proposal.pending?.mode === 'direct'
+      ? { inline_keyboard: [[{ text: '✅ Agregar a portals.yml', callback_data: 'pac' }, { text: '❌ Cancelar', callback_data: 'pax' }]] }
+      : undefined;
+    await ctx.api.sendMessage(chat.id, proposal.text, buttons ? { reply_markup: buttons } : undefined);
     return;
   }
 

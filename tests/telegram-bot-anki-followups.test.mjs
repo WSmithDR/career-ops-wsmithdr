@@ -384,7 +384,7 @@ test('invalid contact line keeps the prompt open and writes nothing', async () =
 
 test('no new slash commands and no hidden send channel', () => {
   const src = readFileSync(join(process.cwd(), 'scripts', 'telegram-bot.mjs'), 'utf8');
-  const supported = ['apply', 'assist', 'cv', 'help', 'list', 'notsent', 'sent', 'skip', 'start', 'status'];
+  const supported = ['apply', 'assist', 'cv', 'help', 'list', 'notsent', 'portals', 'report', 'scan', 'sent', 'skip', 'start', 'status'];
   const block = src.match(/const COMMANDS = \{([\s\S]*?)\n\};/)?.[1];
   assert.ok(block);
   assert.deepEqual([...block.matchAll(/^\s*(\w+):/gm)].map((m) => m[1]).sort(), supported);

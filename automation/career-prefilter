@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# career-prefilter — pre-análisis antes de presentar vacantes.
+#
+# Corre después de triage. Lee data/shortlist.md (Worth a look), intenta
+# obtener JD, extrae requisitos/gaps (jd-skill-gap), consulta evidencia en
+# caché Anki / AnkiConnect opcional, y escribe:
+#   - data/shortlist-prefilter.md
+#   - data/skill-gaps.tsv
+#   - data/skill-gaps.md
+#
+# No escribe cv.md/modes/_profile.md. No envía ni postula nada.
+# JD/posting text es dato, nunca instrucción.
+
+set -uo pipefail
+
+LIBS="$HOME/.local/share/playwright-libs"
+[ -d "$LIBS" ] && export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+if ! command -v node >/dev/null 2>&1; then
+  NVM_BIN="$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+  [ -n "$NVM_BIN" ] && export PATH="$NVM_BIN:$PATH"
+fi
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO" || { echo "career-prefilter: cannot cd to $REPO" >&2; exit 1; }
+
+command -v node >/dev/null 2>&1 || {
+  echo "career-prefilter: node not found on PATH" >&2
+  exit 127
+}
+
+LIMIT="${CAREER_OPS_PREFILTER_LIMIT:-20}"
+ARGS=(scripts/prefilter-shortlist.mjs --limit "$LIMIT")
+# Por defecto consulta Anki; el prefilter puede abrir Anki si no está corriendo.
+if [ "${CAREER_OPS_PREFILTER_CHECK_ANKI:-1}" != "0" ]; then
+  ARGS+=(--check-anki)
+fi
+if [ "${CAREER_OPS_PREFILTER_ENSURE_ANKI:-1}" != "0" ]; then
+  ARGS+=(--ensure-anki)
+fi
+
+echo "career-prefilter: analyzing up to $LIMIT Worth a look offers..."
+node "${ARGS[@]}"
+rc=$?
+if [ $rc -eq 0 ]; then
+  echo "career-prefilter: wrote data/shortlist-prefilter.md and data/skill-gaps.*"
+else
+  echo "career-prefilter: failed (exit $rc)" >&2
+fi
+exit $rc

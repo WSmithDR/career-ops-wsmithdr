@@ -64,13 +64,15 @@ function systemdActive(unit) {
 // ── 1. crontab clásico (automation/) ──────────────────────────────────
 
 const CRON_JOBS = [
-  { name: 'anki',    dow: '1-5', h: '7',  m: '5',  wrapper: 'career-anki',   args: '' },
-  { name: 'scan',    dow: '1-5', h: '7',  m: '17', wrapper: 'career-scan',    args: '--quiet' },
-  { name: 'triage',  dow: '1-5', h: '7',  m: '41', wrapper: 'career-triage',  args: '' },
-  { name: 'recheck', dow: '1',   h: '8',  m: '12', wrapper: 'career-recheck', args: '7' },
-  { name: 'harvest', dow: '1',   h: '8',  m: '46', wrapper: 'career-harvest', args: '' },
-  { name: 'selftest',dow: '1',   h: '9',  m: '3',  wrapper: 'career-selftest',args: '' },
-  { name: 'heartbeat',dow:'1-5', h: '9',  m: '30', wrapper: 'heartbeat',      args: '' },
+  { name: 'anki',      dow: '1-5', h: '7',  m: '5',  wrapper: 'career-anki',     args: '' },
+  { name: 'scan',      dow: '1-5', h: '7',  m: '17', wrapper: 'career-scan',      args: '--quiet' },
+  { name: 'triage',    dow: '1-5', h: '7',  m: '41', wrapper: 'career-triage',    args: '' },
+  { name: 'prefilter', dow: '1-5', h: '7',  m: '55', wrapper: 'career-prefilter', args: '' },
+  { name: 'report',    dow: '1-5', h: '8',  m: '5',  wrapper: 'career-report',    args: '' },
+  { name: 'recheck',   dow: '1',   h: '8',  m: '12', wrapper: 'career-recheck',   args: '7' },
+  { name: 'harvest',   dow: '1',   h: '8',  m: '46', wrapper: 'career-harvest',   args: '' },
+  { name: 'selftest',  dow: '1',   h: '9',  m: '3',  wrapper: 'career-selftest',  args: '' },
+  { name: 'heartbeat', dow: '1-5', h: '9',  m: '30', wrapper: 'heartbeat',        args: '' },
 ];
 
 const envLine = `CAREER_OPS_ROOT=${REPO}`;
@@ -93,9 +95,9 @@ if (!cronHasMarker) {
   const next = (current ? current + '\n\n' : '') + cronBody;
   crontabInstall(next);
   changed = true;
-  actions.push('crontab clásico (7 jobs) instalado con paths del repo real');
+  actions.push('crontab clásico (8 jobs) instalado con paths del repo real');
 } else {
-  actions.push('crontab clásico ya instalado');
+  actions.push('crontab clásico ya instalado (reinstala si falta career-prefilter)');
 }
 
 // ── 2. crontab de auto-run (cada 6 horas) ─────────────────────────────

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -uo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO" || exit 1
+command -v node >/dev/null 2>&1 || { NVM_BIN="$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"; [ -n "$NVM_BIN" ] && export PATH="$NVM_BIN:$PATH"; }
+node scripts/automation-report.mjs --send

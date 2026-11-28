@@ -19,7 +19,7 @@
  *   node scripts/notify-new-shortlist.mjs --dry-run       # preview, no envía
  */
 
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { offerHash, encodeCallback } from '../scripts/telegram-bot.mjs';
@@ -156,14 +156,9 @@ function telegramSendMessage(chatId, text, replyMarkup) {
   }
   if (!TOKEN || !CHAT_ID) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID');
 
-  const body = { chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: false };
+  const body = { chat_id: chatId, text, disable_web_page_preview: true };
   if (replyMarkup) body.reply_markup = replyMarkup;
   let res = telegramSendOnce(chatId, body);
-  if (!res.ok && /can't parse entities|parse entities/i.test(String(res.parsed?.description || res.raw))) {
-    log('Telegram Markdown parse failed, retrying without parse_mode');
-    const { parse_mode: _pm, ...plain } = body;
-    res = telegramSendOnce(chatId, plain);
-  }
   logTelegramEvent({
     dir: 'out', kind: 'sendMessage', source: 'notify-shortlist', chatId, text, ok: res.ok,
     ...(res.ok ? {} : { error: String(res.parsed?.description || res.raw).slice(0, 500) }),
@@ -172,21 +167,94 @@ function telegramSendMessage(chatId, text, replyMarkup) {
   return { ok: res.ok };
 }
 
+import { findReportForOffer } from '../scripts/telegram-bot.mjs';
+
+function readFileSafe(file) {
+  try { return readFileSync(file, 'utf-8'); } catch { return ''; }
+}
+
+function findReportFile(num, root) {
+  const dir = join(root, 'reports');
+  if (!existsSync(dir)) return null;
+  const files = readdirSync(dir).filter((f) => f.startsWith(`${num}-`) && f.endsWith('.md')).sort();
+  return files.length ? join(dir, files[0]) : null;
+}
+
+function extractSection(text, heading) {
+  const start = String(text || '').indexOf(heading);
+  if (start < 0) return '';
+  const body = String(text || '').slice(start).split('\n').slice(1);
+  const lines = [];
+  for (const line of body) {
+    if (/^##\s+/.test(line)) break;
+    lines.push(line);
+  }
+  return lines.join('\n').replace(/\s+/g, ' ').trim();
+}
+
+function compactRequirements(text, maxItems = 3, maxLen = 260) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const parts = clean.split(/(?<=[.;:])\s+|\s+[•\-]\s+|\n+/).map((s) => s.replace(/^[•\-]\s*/, '').trim()).filter(Boolean);
+  const items = [];
+  let total = 0;
+  for (const p of parts.length ? parts : [clean]) {
+    const item = p.length > 110 ? `${p.slice(0, 107)}…` : p;
+    if (total + item.length > maxLen) break;
+    items.push(item);
+    total += item.length;
+    if (items.length >= maxItems) break;
+  }
+  return items;
+}
+
+function readReportInfo(num, root) {
+  const file = findReportFile(num, root);
+  if (!file) return null;
+  const text = readFileSafe(file);
+  const scoreM = text.match(/\*\*Score:\*\*\s*([^\n]+)/);
+  const recM = text.match(/\*\*Recommendation:\*\*\s*([^\n]+)/);
+  const fitM = text.match(/Fit reasoning:\s*([^\n]+)/);
+  return {
+    scoreLine: scoreM ? scoreM[1].trim() : '',
+    recommendation: recM ? recM[1].trim() : '',
+    fitLine: fitM ? fitM[1].trim() : '',
+    mustHave: extractSection(text, '### B.1 Must-have requirements'),
+    niceToHave: extractSection(text, '### B.2 Nice-to-have requirements'),
+  };
+}
+
+function offerRequirementLines(offer) {
+  const found = findReportForOffer(offer, { root: DATA_ROOT });
+  if (!found?.num) return ['Requisitos: sin reporte/JD archivada (no confirmo desde el título).'];
+  const info = readReportInfo(found.num, DATA_ROOT);
+  if (!info) return ['Requisitos: reporte señalado pero no pude leerlo.'];
+  const lines = [];
+  const meta = [info.scoreLine, info.recommendation, info.fitLine].filter(Boolean).join(' | ');
+  if (meta) lines.push(`Reporte: ${meta}`);
+  const must = compactRequirements(info.mustHave, 3);
+  const nice = compactRequirements(info.niceToHave, 2);
+  if (must.length) { lines.push('Must-have:'); for (const m of must) lines.push(`- ${m}`); }
+  if (nice.length) { lines.push('Nice-to-have:'); for (const n of nice) lines.push(`- ${n}`); }
+  if (!must.length && !nice.length) lines.push('Requisitos: sin secciones B.1/B.2 legibles.');
+  return lines;
+}
+
 function buildOfferMessage(offer) {
+  const reqLines = offerRequirementLines(offer);
   return [
-    `💼 *${offer.company} — ${offer.role}*`,
-    `📍 ${offer.context || 'Ubicación no especificada'}`,
-    `🔗 ${offer.url}`,
-    '',
-    'Toca ⬜ para elegirla o 💬 para decir por qué no.',
+    `${offer.company} — ${offer.role}`,
+    `Ubicación/contexto: ${offer.context || 'No especificada'}`,
+    ...reqLines,
+    `Link: ${offer.url}`,
   ].join('\n');
 }
 
 function buildOfferKeyboard(offer) {
   return {
     inline_keyboard: [[
-      { text: '⬜ Elegir', callback_data: encodeCallback({ type: 'o', hash: offer.hash }) },
-      { text: '💬 ¿Por qué no?', callback_data: encodeCallback({ type: 'w', hash: offer.hash }) },
+      { text: 'Elegir', callback_data: encodeCallback({ type: 'o', hash: offer.hash }) },
+      { text: 'Por qué no', callback_data: encodeCallback({ type: 'w', hash: offer.hash }) },
     ]],
   };
 }
@@ -206,7 +274,7 @@ function buildControlKeyboard() {
 
 function buildSummary(count, sectionLabel, skipped) {
   const delta = skipped > 0 ? ` (${skipped} ya notificadas)` : '';
-  return `📋 *Shortlist — ${sectionLabel}*\n${count} oferta(s) nueva(s)${delta}. Elige con los botones.`;
+  return `Shortlist ${sectionLabel}\n${count} oferta(s) nueva(s)${delta}. Usa los botones por oferta.`;
 }
 
 async function main() {
