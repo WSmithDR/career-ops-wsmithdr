@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# career-inbox-drain — procesa intents seguros del agent inbox (Telegram/cola).
+# Allowlist estricta: solo tareas seguras; nada de apply/send/profile writes.
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO" || { echo "career-inbox-drain: cannot cd to $REPO" >&2; exit 1; }
+
+command -v node >/dev/null 2>&1 || {
+  NVM_BIN="$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+  [ -n "$NVM_BIN" ] && export PATH="$NVM_BIN:$PATH"
+}
+command -v node >/dev/null 2>&1 || { echo "career-inbox-drain: node not found" >&2; exit 127; }
+
+node scripts/drain-telegram-inbox.mjs "$@"

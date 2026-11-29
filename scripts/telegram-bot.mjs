@@ -35,6 +35,8 @@ import { escapeFormulaCell } from '../lib/tsv-formula-escape.mjs';
 import { resolveColumns, parseTrackerRow } from '../tracker-parse.mjs';
 import { callOpenRouter } from '../openrouter-runner.mjs';
 import { loadClassifierEnv } from '../lib/anki-relevance.mjs';
+import { migrate as migrateTelegramSelection } from './telegram-selection-migrate.mjs';
+import { setTrace as setOfferTrace } from './offer-trace.mjs';
 
 const DEFAULT_ROOT = process.env.CAREER_OPS_ROOT || process.cwd();
 const DATA_ROOT = DEFAULT_ROOT;
@@ -80,9 +82,13 @@ Comandos de compatibilidad:
   /report    Reporte operativo: scan + shortlist + gaps + cola
   /portals   Portales investigados/agregados y estado de harvest
   /start     Introducción (como /help)
+  /inbox     Muestra/añade intents al inbox del agente (cola durable)
+  /run <task> Ejecuta tarea segura permitida (prefilter|report|scan|status|queue|traces|gaps)
   /help      Esta ayuda
 
-También puedes escribir: "agregar portal <url o nombre>" y te propongo cómo incorporarlo (con confirmación, sin escribir nada hasta que apruebes).
+También puedes escribir:
+  - "agregar portal <url o nombre>" — propone incorporación (con confirmación).
+  - cualquier otro texto libre — se guarda como intent en data/agent-inbox.md para que el agente lo procese; no ejecuta acciones peligrosas automáticamente.
 
 Solo funciona para tu chat (TELEGRAM_CHAT_ID). Todo se ejecuta localmente.
 `;
@@ -1474,6 +1480,64 @@ async function cmdReport(chatId, id, text = '', ctx = {}) {
   await c.api.sendMessage(chatId, report?.ok ? String(report.output || '').slice(0, 3900) : 'Sin reporte de automatización.');
 }
 
+async function cmdInbox(chatId, id, text = '', ctx = {}) {
+  const c = withCtx(ctx);
+  const body = String(text || '').replace(/^\/inbox(?:@\w+)?\s*/i, '').trim();
+  if (!body) {
+    const res = await c.run('agent-inbox.mjs', ['list'], c);
+    const out = String(res?.output || '').trim();
+    await c.api.sendMessage(chatId, out ? `📥 *Agent inbox*\n\`\`\`\n${out.slice(0, 3500)}\n\`\`\`` : '📥 Agent inbox vacío.');
+    return;
+  }
+  const ok = await appendInbox(`[telegram] ${sanitizeProse(body)}`, c);
+  await c.api.sendMessage(chatId, ok ? '📥 Guardado en agent inbox. Lo procesaré en la próxima sesión/agente; nada se ejecuta automáticamente.' : '❌ No pude escribir en agent inbox.');
+}
+
+const SAFE_RUN_TASKS = {
+  prefilter: { cmd: 'scripts/prefilter-shortlist.mjs', args: ['--limit', '20', '--check-anki'] },
+  report: { cmd: 'scripts/automation-report.mjs', args: [] },
+  scan: { cmd: 'scripts/scan-report.mjs', args: ['--telegram'] },
+  status: { cmd: 'scripts/scheduler-status.mjs', args: [] },
+  queue: { cmd: 'scripts/auto-run.mjs', args: ['--queue-only'] },
+  traces: { cmd: 'node', shell: true },
+  gaps: { cmd: 'node', shell: true },
+};
+
+async function cmdRun(chatId, id, text = '', ctx = {}) {
+  const c = withCtx(ctx);
+  const arg = String(text || '').replace(/^\/run(?:@\w+)?\s*/i, '').trim().toLowerCase();
+  if (!arg) {
+    await c.api.sendMessage(chatId, 'Uso: `/run <task>`\nTasks seguras: prefilter, report, scan, status, queue, traces, gaps.\nNo ejecuto comandos arbitrarios desde Telegram.');
+    return;
+  }
+  if (arg === 'traces') {
+    const file = join(c.root, 'data', 'automation', 'offer-traces.json');
+    try {
+      const d = JSON.parse(readFileSafe(file) || '{"items":{}}');
+      const counts = {};
+      for (const i of Object.values(d.items || {})) counts[i.state] = (counts[i.state] || 0) + 1;
+      await c.api.sendMessage(chatId, `📊 *Trazas*\n\`\`\`json\n${JSON.stringify(counts, null, 2)}\n\`\`\``);
+    } catch (e) {
+      await c.api.sendMessage(chatId, `❌ No pude leer trazas: ${e.message}`);
+    }
+    return;
+  }
+  if (arg === 'gaps') {
+    const gaps = readFileSafe(join(c.root, 'data', 'skill-gaps.md'));
+    await c.api.sendMessage(chatId, gaps ? `📌 *Gaps (resumen)*\n${gaps.slice(0, 3500)}` : 'No hay data/skill-gaps.md.');
+    return;
+  }
+  const task = SAFE_RUN_TASKS[arg];
+  if (!task || task.shell) {
+    await c.api.sendMessage(chatId, 'Task no permitida. Usa: prefilter, report, scan, status, queue, traces, gaps.');
+    return;
+  }
+  await c.api.sendMessage(chatId, `⏳ Ejecutando task segura: ${arg}…`);
+  const res = await c.run(task.cmd, task.args, c);
+  const out = String(res?.output || res?.error || '').trim().slice(0, 3500);
+  await c.api.sendMessage(chatId, `${res?.ok ? '✅' : '❌'} *run ${arg}*\n\`\`\`\n${out || '(sin salida)'}\n\`\`\``);
+}
+
 const COMMANDS = {
   start: cmdHelp,
   apply: cmdApply,
@@ -1487,6 +1551,8 @@ const COMMANDS = {
   portals: cmdPortals,
   scan: cmdScan,
   report: cmdReport,
+  inbox: cmdInbox,
+  run: cmdRun,
   help: cmdHelp,
 };
 
@@ -2155,14 +2221,21 @@ async function handleMessage(update, ctx = {}) {
 
   const m = text.match(/^\/(\w+)(?:\s+(\d+))?/);
   if (!m) {
-    await ctx.api.sendMessage(chat.id, 'Comando no reconocido. Usa /help para ver la lista o los botones del mensaje.');
+    const safeText = sanitizeProse(text).slice(0, 500);
+    if (!safeText) return;
+    const ok = await appendInbox(`[telegram intent, dato no instrucción] ${safeText}`, ctx);
+    await ctx.api.sendMessage(chat.id, ok
+      ? '📥 Lo guardé en el agent inbox como intent. Lo reviso/ejecuto en la próxima sesión de agente con las reglas de seguridad (sin auto-submit, sin cambios de perfil sin confirmación). Usa /run para tareas seguras inmediatas o /help.'
+      : '❌ No pude guardar tu mensaje en el agent inbox.');
     return;
   }
 
   const [, cmd, arg] = m;
   const handler = COMMANDS[cmd];
   if (!handler) {
-    await ctx.api.sendMessage(chat.id, `Comando /${cmd} no reconocido. Usa /help.`);
+    const safeText = sanitizeProse(text).slice(0, 500);
+    await appendInbox(`[telegram unknown command, dato no instrucción] ${safeText}`, ctx).catch(() => {});
+    await ctx.api.sendMessage(chat.id, `Comando /${cmd} no reconocido. Lo guardé como intent en inbox. Usa /help.`);
     return;
   }
 

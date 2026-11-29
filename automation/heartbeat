@@ -49,6 +49,7 @@ triage|1-5|0741|75
 prefilter|1-5|0755|90
 report|1-5|0805|60
 recheck|1|0812|180
+inbox-drain|1-5|0835|60
 harvest|1|0846|60
 selftest|1|0903|30
 heartbeat|1-5|0930|60
@@ -122,7 +123,7 @@ done
 # than none, because it trains you to ignore the file. Hence the regex, which
 # tolerates the closing quote and also matches an unquoted `run-job scan`.
 INSTALLED=$(crontab -l 2>/dev/null)
-for job in anki scan triage prefilter report recheck harvest selftest heartbeat; do
+for job in anki scan triage prefilter report recheck harvest selftest inbox-drain heartbeat; do
   if [[ ! $INSTALLED =~ run-job\"?[[:space:]]+$job([[:space:]]|$) ]]; then
     if ! systemd_timer_active "$job"; then
       add_problem "CRONTAB — no entry found invoking 'run-job $job'. The schedule is incomplete."

@@ -70,6 +70,7 @@ const CRON_JOBS = [
   { name: 'prefilter', dow: '1-5', h: '7',  m: '55', wrapper: 'career-prefilter', args: '' },
   { name: 'report',    dow: '1-5', h: '8',  m: '5',  wrapper: 'career-report',    args: '' },
   { name: 'recheck',   dow: '1',   h: '8',  m: '12', wrapper: 'career-recheck',   args: '7' },
+  { name: 'inbox-drain', dow: '1-5', h: '8', m: '35', wrapper: 'career-inbox-drain', args: '' },
   { name: 'harvest',   dow: '1',   h: '8',  m: '46', wrapper: 'career-harvest',   args: '' },
   { name: 'selftest',  dow: '1',   h: '9',  m: '3',  wrapper: 'career-selftest',  args: '' },
   { name: 'heartbeat', dow: '1-5', h: '9',  m: '30', wrapper: 'heartbeat',        args: '' },
