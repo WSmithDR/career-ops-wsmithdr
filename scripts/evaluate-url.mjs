@@ -18,6 +18,7 @@ import { getCareerOpsRoot } from '../path-resolver.mjs';
 import { withJdArchiveSection } from '../lib/jd-archive-section.mjs';
 import { isPostingUrl, slugifyCompany, trackerTsvLine, tsvSafe } from '../lib/tracker-addition.mjs';
 import { fetchJdViaKnownApi } from '../browser-extract.mjs';
+import { isDailyQuotaExhausted } from '../openrouter-runner.mjs';
 
 const USAGE = 'Usage: node scripts/evaluate-url.mjs <report-num> <url> [--dry-run] [--json] [--summary] [--with-llm]';
 const args = process.argv.slice(2);
@@ -258,10 +259,7 @@ function buildReport({ jd, company, role, reportPath }) {
 }
 
 // ── LLM cost / rate-limit guard ─────────────────────────────────────────
-// Reads OPENROUTER_API_KEY from the environment or from {DATA_ROOT}/.env so
-// evaluate-url can decide up front whether the LLM path is even possible,
-// falling back to the heuristic skeleton instead of crashing when credentials
-// or cost limits are unavailable.
+// Supports OpenRouter (default) and opencode CLI provider (free/local, dynamic models).
 function readEnvFile(key) {
   try {
     const envPath = join(DATA_ROOT, '.env');
@@ -274,18 +272,33 @@ function readEnvFile(key) {
   return undefined;
 }
 
-function llmGuard() {
+function evalProvider() {
+  const explicit = (process.env.CAREER_OPS_EVAL_PROVIDER || readEnvFile('CAREER_OPS_EVAL_PROVIDER') || '').trim().toLowerCase();
+  if (explicit) return explicit;
   const key = process.env.OPENROUTER_API_KEY || readEnvFile('OPENROUTER_API_KEY');
+  if (key) return 'openrouter';
+  try { execFileSync('opencode', ['--version'], { stdio: 'ignore', timeout: 5000 }); return 'opencode'; } catch {}
+  return 'openrouter';
+}
+
+function llmGuard() {
+  const provider = evalProvider();
   const costCap = Number(process.env.CAREER_OPS_EVAL_MAX_COST_USD);
+  if (provider === 'opencode') {
+    try { execFileSync('opencode', ['--version'], { stdio: 'ignore', timeout: 5000 }); }
+    catch { return { available: false, reason: 'opencode CLI not found', rateLimit: 'blocked:no-provider', costEstimate: 0, provider }; }
+    return { available: true, reason: 'opencode ok', rateLimit: 'ok', costEstimate: 0, provider };
+  }
+  const key = process.env.OPENROUTER_API_KEY || readEnvFile('OPENROUTER_API_KEY');
   if (!key) {
     return {
       available: false,
       reason: 'OPENROUTER_API_KEY is not set (environment or .env)',
       rateLimit: 'blocked:no-credentials',
       costEstimate: null,
+      provider,
     };
   }
-  // OpenRouter free-model rotation (no pinned model) costs $0 per run.
   const pinned = Boolean(process.env.CAREER_OPS_MODEL);
   const costEstimate = pinned ? null : 0;
   if (Number.isFinite(costCap) && costCap >= 0 && costEstimate !== null && costEstimate > costCap) {
@@ -294,9 +307,10 @@ function llmGuard() {
       reason: `estimated cost $${costEstimate} exceeds CAREER_OPS_EVAL_MAX_COST_USD=$${costCap}`,
       rateLimit: 'blocked:cost-cap',
       costEstimate,
+      provider,
     };
   }
-  return { available: true, reason: 'credentials ok', rateLimit: 'ok', costEstimate };
+  return { available: true, reason: 'credentials ok', rateLimit: 'ok', costEstimate, provider };
 }
 
 // ── CRITERION FOR PROMOTING TO "RELIABLE BLOCKS A-G" ────────────────────
@@ -343,6 +357,7 @@ async function main() {
   };
   let writtenReportPath = null;
   let writtenTsvPath = null;
+  let quotaPause = null;
 
   if (WITH_LLM) {
     llm.attempted = true;
@@ -351,18 +366,22 @@ async function main() {
     llm.costEstimate = guard.costEstimate;
     if (!guard.available) {
       llm.reason = guard.reason;
+      llm.provider = guard.provider;
       warn(`⚠ LLM evaluation requested but not available: ${guard.reason}; falling back to heuristic skeleton.`);
       mode = 'heuristic';
     } else {
       mode = 'llm';
+      llm.provider = guard.provider;
       try {
+        const runEnv = { ...process.env, CAREER_OPS_ROOT: DATA_ROOT };
+        if (guard.provider === 'opencode') runEnv.CAREER_OPS_EVAL_PROVIDER = 'opencode';
         const res = execFileSync(process.execPath, [join(DATA_ROOT, 'openrouter-runner.mjs'), 'evaluate', jd.url || URL], {
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, CAREER_OPS_ROOT: DATA_ROOT },
+          env: runEnv,
           timeout: 300_000,
           cwd: DATA_ROOT,
         });
-        const output = res.stdout.toString();
+        const output = res.toString();
         llm.ok = true;
         const scoreM = output.match(/\*\*Score:\*\*\s*(\d+(?:\.\d+)?)/) || output.match(/(?:^|\n)\s*score:\s*(\d+(?:\.\d+)?)/im);
         llm.score = scoreM ? parseFloat(scoreM[1]) : null;
@@ -383,10 +402,28 @@ async function main() {
         log(`✅ Evaluación LLM completada: ${company} — ${role} (reporte gestionado por openrouter-runner)`);
       } catch (err) {
         llm.ok = false;
-        llm.error = String(err.message || err).slice(0, 300);
+        const stderr = String(err.stderr || '');
+        const stdout = String(err.stdout || '');
+        const combined = `${err.message || ''}\n${stderr}\n${stdout}`;
+        llm.error = cleanText(combined, 500);
         llm.reason = llm.error;
-        mode = 'heuristic';
-        warn(`⚠ LLM evaluation failed: ${llm.error}; falling back to heuristic skeleton.`);
+        const quotaHit = err.name === 'QuotaExhaustedError'
+          || /QuotaExhaustedError|daily (free[- ]tier )?quota exhausted|free-models-per-day|daily limit exceeded|All .*active models reported exhausted daily quota/i.test(combined)
+          || isDailyQuotaExhausted(429, combined);
+        if (quotaHit) {
+          const untilMatch = combined.match(/restore expected ([0-9T:\-+.Z]+)/i) || combined.match(/"until"\s*:\s*"([^"]+)"/i);
+          const quotaUntil = untilMatch ? untilMatch[1] : null;
+          quotaPause = {
+            reason: 'quota_exhausted',
+            quotaUntil,
+            message: cleanText(combined, 300),
+          };
+          mode = 'paused_quota';
+          warn(`⚠ LLM quota exhausted; pausing without writing A-G skeleton. ${quotaUntil ? `Restore expected: ${quotaUntil}` : ''}`.trim());
+        } else {
+          mode = 'heuristic';
+          warn(`⚠ LLM evaluation failed: ${llm.error}; falling back to heuristic skeleton.`);
+        }
       }
     }
   }
@@ -407,6 +444,42 @@ async function main() {
   };
   if (agPromotion.met) {
     log(`✅ Bloques A–G promovidos a confiables: ${company} — ${role} (score ${llm.score}, legitimidad ${llm.legitimacyTier})`);
+  }
+
+  if (quotaPause) {
+    const paused = {
+      ok: false,
+      paused: true,
+      pausedQuota: true,
+      reason: quotaPause.reason,
+      quotaUntil: quotaPause.quotaUntil,
+      message: quotaPause.message,
+      reportNum: padded,
+      url: jd.url || URL,
+      company,
+      role,
+      mode,
+      llm: {
+        attempted: llm.attempted,
+        ok: llm.ok,
+        reason: llm.reason,
+        costEstimate: llm.costEstimate,
+        rateLimit: llm.rateLimit,
+        error: llm.error,
+        score: llm.score,
+        legitimacyTier: llm.legitimacyTier,
+        blocksPresent: llm.blocksPresent,
+        urlVerified: llm.urlVerified,
+      },
+      agPromotion,
+    };
+    if (JSON_OUT) {
+      console.log(JSON.stringify(paused));
+    } else {
+      console.error(`Paused quota: ${quotaPause.message}`);
+    }
+    process.exitCode = 75;
+    return;
   }
 
   if (mode === 'heuristic') {

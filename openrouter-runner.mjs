@@ -240,6 +240,7 @@ const PROVIDER_PRIORITY = [
 // In-memory model list — populated on first callOpenRouter()
 let freeModels = null;   // string[]
 let modelIndex = 0;      // current position in rotation
+const sessionExcludedModels = new Set(); // per-run exclusions (bad output, not persisted)
 
 // Persistent blacklist file — survives process restarts. data/ is User Layer
 // (gitignored runtime state), so it follows the data root like every other
@@ -473,18 +474,90 @@ export function buildCachedSystemMessage(systemPrompt) {
 }
 
 // ---------------------------------------------------------------------------
-// OpenRouter API call — automatic model rotation with fallback
+// LLM call — OpenRouter or opencode (dynamic model rotation/fallback)
 // ---------------------------------------------------------------------------
-async function callOpenRouter(systemPrompt, userMessage) {
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key) {
-    throw new Error(
-      'OPENROUTER_API_KEY not found.\n' +
-      'Copy .env.example to .env and add your API key.\n' +
-      'Free key: https://openrouter.ai'
-    );
-  }
+import { execFileSync as execFileSyncChild } from 'node:child_process';
 
+export function resolveEvalProvider() {
+  const explicit = String(process.env.CAREER_OPS_EVAL_PROVIDER || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  if (process.env.OPENROUTER_API_KEY) return 'openrouter';
+  try { execFileSyncChild('opencode', ['--version'], { stdio: 'ignore', timeout: 5000 }); return 'opencode'; } catch {}
+  return 'openrouter';
+}
+
+function getOpencodeModels() {
+  try {
+    const out = execFileSyncChild('opencode', ['models'], { encoding: 'utf-8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return out.split('\n').map(s => s.trim()).filter(Boolean);
+  } catch { return []; }
+}
+
+function parseOpencodeJson(output) {
+  let text = '';
+  let usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  for (const line of String(output || '').split('\n')) {
+    const t = line.trim();
+    if (!t.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(t);
+      if (obj.type === 'text' && obj.part?.text) text += obj.part.text;
+      if (obj.type === 'step_finish' && obj.part?.tokens) {
+        const tok = obj.part.tokens;
+        usage = {
+          inputTokens: Number(tok.input || 0) + Number(tok.cache?.read || 0) + Number(tok.cache?.write || 0),
+          outputTokens: Number(tok.output || 0),
+          reasoningTokens: Number(tok.reasoning || 0),
+          totalTokens: Number(tok.total || 0),
+        };
+      }
+    } catch {}
+  }
+  return { content: text.trim(), usage };
+}
+
+async function callOpencode(systemPrompt, userMessage) {
+  const all = getOpencodeModels();
+  const free = all.filter(m => /free/i.test(m));
+  const models = (free.length ? free : all).filter(m => !sessionExcludedModels.has(m));
+  if (models.length === 0) throw new Error('No opencode models available');
+  const pinned = process.env.CAREER_OPS_MODEL;
+  const ordered = pinned ? [pinned, ...models.filter(m => m !== pinned)] : models;
+  let lastErr;
+  for (const model of ordered) {
+    process.stdout.write(`[model] ${model} (opencode) ... `);
+    try {
+      const prompt = `${systemPrompt}\n\n---\n\n${userMessage}`;
+      const out = execFileSyncChild('opencode', ['run', '--model', model, '--format', 'json'], {
+        input: prompt,
+        encoding: 'utf-8',
+        timeout: getModelTimeoutMs(),
+        cwd: getCareerOpsRoot(),
+        maxBuffer: 10 * 1024 * 1024,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const { content, usage } = parseOpencodeJson(out);
+      if (!content) throw new Error('Empty response');
+      const validation = validateEvaluationResponse(content);
+      if (!validation.ok) {
+        sessionExcludedModels.add(model);
+        lastErr = new Error(`Model output rejected (${validation.reason})`);
+        console.log(`FAILED (${validation.reason}) — trying next model`);
+        continue;
+      }
+      activeModel = model;
+      console.log('OK');
+      return { content, usage };
+    } catch (e) {
+      lastErr = e;
+      console.log(`FAILED (${String(e.message||e).slice(0,120)})`);
+    }
+  }
+  throw lastErr || new Error('All opencode models failed');
+}
+
+async function callOpenRouter(systemPrompt, userMessage) {
+  if (resolveEvalProvider() === 'opencode') return callOpencode(systemPrompt, userMessage);
   const pinnedModel = process.env.CAREER_OPS_MODEL;
   if (pinnedModel) {
     activeModel = pinnedModel;
@@ -553,8 +626,15 @@ async function callOpenRouter(systemPrompt, userMessage) {
       .flatMap(([m, until]) => (Number.isFinite(Date.parse(until)) && Date.parse(until) > Date.now() ? [m] : []))
   );
 
-  // Build the active (non-blacklisted, quota-available) model list in rotation order
-  let active = models.filter(m => !blacklistedModels.has(m) && !unavailable.has(m));
+  // Build the active (non-blacklisted, quota/session-unavailable) model list in rotation order
+  let active = models.filter(m => !blacklistedModels.has(m) && !unavailable.has(m) && !sessionExcludedModels.has(m));
+  if (active.length === 0) {
+    if (sessionExcludedModels.size > 0 && models.some(m => !blacklistedModels.has(m) && !unavailable.has(m))) {
+      console.log('⚠️  All non-quota models excluded this session — resetting session exclusions');
+      sessionExcludedModels.clear();
+      active = models.filter(m => !blacklistedModels.has(m) && !unavailable.has(m));
+    }
+  }
   if (active.length === 0) {
     if (unavailable.size > 0) {
       throw new QuotaExhaustedError('All free models are outside their recorded quota restoration window.');
@@ -626,6 +706,15 @@ async function callOpenRouter(systemPrompt, userMessage) {
 
       const content = data.choices?.[0]?.message?.content ?? '';
       if (!content) throw new Error('Empty response');
+
+      const validation = validateEvaluationResponse(content);
+      if (!validation.ok) {
+        sessionExcludedModels.add(model);
+        lastError = new Error(`Model output rejected (${validation.reason})`);
+        console.log(`FAILED (${validation.reason}) — trying next model`);
+        if (excludeFromActive(model)) attempt--;
+        continue;
+      }
 
       const usage = normalizeOpenAIUsage(data.usage);
 
@@ -1427,7 +1516,7 @@ if (invokedDirectly) loadEnvFile();
 const ctx = invokedDirectly ? loadContext() : null;
 
 // Load free models list before running any AI command (skip when a model is pinned)
-if (invokedDirectly && ['evaluate', 'eval', 'pipeline', 'apply', 'models'].includes(command) && !process.env.CAREER_OPS_MODEL) {
+if (invokedDirectly && ['evaluate', 'eval', 'pipeline', 'apply', 'models'].includes(command) && !process.env.CAREER_OPS_MODEL && resolveEvalProvider() !== 'opencode') {
   await loadFreeModels();
 }
 
@@ -1501,5 +1590,5 @@ MODEL SELECTION:
 
 if (invokedDirectly && ['scan', 'evaluate', 'eval', 'pipeline', 'apply'].includes(command)) {
   const modelName = process.env.CAREER_OPS_MODEL || activeModel || 'free-rotation';
-  console.log('\n' + formatBreakdown(tracker, modelName, 'openrouter'));
+  console.log('\n' + formatBreakdown(tracker, modelName, resolveEvalProvider()));
 }

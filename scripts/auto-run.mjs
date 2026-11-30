@@ -79,6 +79,8 @@ const QUEUE_LIMIT = QUEUE_LIMIT_ARG ? Number(QUEUE_LIMIT_ARG.split('=')[1] || ar
 const MAX_COST_ARG = args.find((a) => a === '--max-cost' || a.startsWith('--max-cost='));
 const MAX_COST = MAX_COST_ARG ? Number(MAX_COST_ARG.split('=')[1] || args[args.indexOf(MAX_COST_ARG) + 1]) : Infinity;
 const QUEUE_MAX_ATTEMPTS = 3;
+const QUOTA_PAUSE_EXIT_CODE = 75;
+const QUOTA_PAUSE_DEFAULT_MS = 60 * 60 * 1000;
 
 // Coste estimado por tipo de tarea (USD, aproximado). Solo se usa para el
 // guardado de presupuesto --max-cost; nunca se cobra de verdad aquí.
@@ -112,6 +114,8 @@ function normalizeQueue(q) {
     const attempts = Number.isFinite(t?.attempts) ? t.attempts : (status === 'failed' ? 1 : 0);
     const cmd = Array.isArray(t?.cmd) ? [...t.cmd] : [];
     if (action === 'evaluate' && cmd[0] === 'scripts/evaluate-url.mjs') cmd[1] = '__RESERVE__';
+    const blockedQuota = Boolean(t?.blockedQuota) || t?.status === 'blocked_quota';
+    const nextStatus = blockedQuota ? 'blocked_quota' : (t?.status || status);
     return {
       id: t?.id || `${Date.now()}-${Math.random()}`,
       action,
@@ -124,11 +128,13 @@ function normalizeQueue(q) {
       lastError: t?.lastError || t?.error || null,
       createdAt: t?.createdAt || t?.created || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      status,
+      status: nextStatus,
       ...(t.deadLetter !== undefined ? { deadLetter: t.deadLetter } : {}),
       ...(t.deadLetterAt ? { deadLetterAt: t.deadLetterAt } : {}),
       ...(t.deadLetterReason ? { deadLetterReason: t.deadLetterReason } : {}),
       ...(t.cost !== undefined ? { cost: t.cost } : {}),
+      ...(t.quotaUntil ? { quotaUntil: t.quotaUntil } : {}),
+      ...(blockedQuota ? { blockedQuota: true } : {}),
     };
   };
   const pending = Array.isArray(inQ.pending) ? inQ.pending.map((t) => normItem(t, 'pending')) : [];
@@ -245,6 +251,28 @@ function materializeCmd(task) {
 
 // ── Procesamiento de cola ───────────────────────────────────────────
 
+function parseQuotaPause(err, task) {
+  const raw = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}\n${String(err?.message || '')}`;
+  let payload = null;
+  for (const line of raw.split('\n').map((l) => l.trim()).filter(Boolean).reverse()) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && (obj.pausedQuota || obj.reason === 'quota_exhausted')) { payload = obj; break; }
+    } catch {}
+  }
+  const quotaUntil = payload?.quotaUntil || task?.quotaUntil || null;
+  const untilMs = quotaUntil ? Date.parse(quotaUntil) : NaN;
+  const nextAttemptAt = Number.isFinite(untilMs) && untilMs > Date.now()
+    ? new Date(untilMs).toISOString()
+    : new Date(Date.now() + QUOTA_PAUSE_DEFAULT_MS).toISOString();
+  return {
+    quotaUntil,
+    nextAttemptAt,
+    message: payload?.message || String(err?.message || 'quota exhausted').slice(0, 300),
+  };
+}
+
 function processQueue(opts = {}) {
   const q = loadQueue();
   const now = Date.now();
@@ -256,9 +284,9 @@ function processQueue(opts = {}) {
   const limit = Number.isFinite(opts.limit) ? opts.limit : Infinity;
   const maxCost = Number.isFinite(opts.maxCost) ? opts.maxCost : Infinity;
 
-  let ran = 0, succeeded = 0, skipped = 0, retried = 0, deadLettered = 0;
+  let ran = 0, succeeded = 0, skipped = 0, retried = 0, deadLettered = 0, quotaPaused = 0;
   let costSoFar = 0;
-  let stoppedByLimit = false, stoppedByCost = false;
+  let stoppedByLimit = false, stoppedByCost = false, stoppedByQuota = false;
 
   for (const task of q.pending) {
     if (ran >= limit) { stoppedByLimit = true; pending.push(task); continue; }
@@ -267,7 +295,7 @@ function processQueue(opts = {}) {
     const estCost = costEstimate(task.action);
     if (costSoFar + estCost > maxCost) { stoppedByCost = true; pending.push(task); continue; }
 
-    if (task.attempts >= (task.maxAttempts || QUEUE_MAX_ATTEMPTS)) {
+    if (!task.blockedQuota && task.attempts >= (task.maxAttempts || QUEUE_MAX_ATTEMPTS)) {
       deadLetter.push({
         ...task,
         attempts: task.attempts,
@@ -297,9 +325,16 @@ function processQueue(opts = {}) {
         execCmd = [...execCmd, '--with-llm'];
       }
       if (!DRY_RUN) {
-        execFileSync(process.execPath, execCmd, {
-          stdio: 'inherit', cwd: DATA_ROOT, env: { ...process.env, CAREER_OPS_ROOT: DATA_ROOT }, timeout: 300_000,
+        const usePipe = task.action === 'evaluate';
+        const res = execFileSync(process.execPath, execCmd, {
+          stdio: usePipe ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+          cwd: DATA_ROOT,
+          env: { ...process.env, CAREER_OPS_ROOT: DATA_ROOT },
+          timeout: 300_000,
         });
+        if (usePipe && res) {
+          if (res.length) process.stdout.write(res);
+        }
       }
       costSoFar += estCost;
       ran++;
@@ -307,6 +342,27 @@ function processQueue(opts = {}) {
       completed.push({ ...task, status: 'completed', completedAt: new Date().toISOString(), attempts: task.attempts + 1, cost: estCost });
     } catch (err) {
       if (reserved) releaseReportNum(reserved);
+      const isQuotaPause = err?.status === QUOTA_PAUSE_EXIT_CODE || err?.code === QUOTA_PAUSE_EXIT_CODE
+        || /quota exhausted|free-models-per-day|daily limit exceeded|QuotaExhaustedError/i.test(`${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`);
+      if (isQuotaPause) {
+        const pause = parseQuotaPause(err, task);
+        pending.push({
+          ...task,
+          blockedQuota: true,
+          status: 'blocked_quota',
+          quotaUntil: pause.quotaUntil || task.quotaUntil || null,
+          nextAttemptAt: pause.nextAttemptAt,
+          lastError: pause.message,
+          updatedAt: new Date().toISOString(),
+        });
+        quotaPaused++;
+        console.warn(`⏸ Cuota agotada, tarea pausada hasta ${pause.nextAttemptAt}: ${task.action} — ${task.target || ''}`);
+        if (task.action === 'evaluate') {
+          stoppedByQuota = true;
+          console.warn('⏹ Pausando cola de evaluación por cuota agotada; se reanudará cuando venza nextAttemptAt.');
+        }
+        continue;
+      }
       const attempts = (task.attempts || 0) + 1;
       costSoFar += estCost;
       ran++;
@@ -326,7 +382,8 @@ function processQueue(opts = {}) {
         console.warn(`💀 Carta muerta: ${task.action} — ${task.target || ''} (${err.message})`);
       } else {
         retried++;
-        const next = { ...task, attempts, lastError: err.message, updatedAt: new Date().toISOString(), status: 'pending' };
+        const next = { ...task, attempts, lastError: err.message, updatedAt: new Date().toISOString(), status: 'pending', blockedQuota: false };
+        delete next.quotaUntil;
         next.nextAttemptAt = new Date(Date.now() + Math.min(60, attempts * 15) * 1000).toISOString();
         pending.push(next);
         console.warn(`⚠ Tarea falló, reintento ${attempts}/${task.maxAttempts || QUEUE_MAX_ATTEMPTS}: ${task.action} — ${err.message}`);
@@ -347,18 +404,21 @@ function processQueue(opts = {}) {
     errored: retried + deadLettered,
     retried,
     deadLettered,
+    quotaPaused,
     skipped,
     remaining: q.pending.length,
     costSoFar,
     stoppedByLimit,
     stoppedByCost,
+    stoppedByQuota,
   };
 }
 
 function printQueueSummary(res) {
-  console.log(`   Cola: ${res.ran} ejecutadas, ${res.succeeded} OK, ${res.retried} reintentadas, ${res.deadLettered} carta(s) muerta(s), ${res.skipped} omitidas (ya evaluadas), ${res.remaining} restantes, coste estimado ≈ $${res.costSoFar.toFixed(3)}`);
+  console.log(`   Cola: ${res.ran} ejecutadas, ${res.succeeded} OK, ${res.retried} reintentadas, ${res.deadLettered} carta(s) muerta(s), ${res.quotaPaused || 0} pausada(s) por cuota, ${res.skipped} omitidas (ya evaluadas), ${res.remaining} restantes, coste estimado ≈ $${res.costSoFar.toFixed(3)}`);
   if (res.stoppedByLimit) console.log('   ⏹ Límite de cola alcanzado (--queue-limit).');
-  if (res.stoppedByCost) console.log(`   💰 Presupuesto de coste alcanzado (--max-cost ${MAX_COST}).`);
+  if (res.stoppedByQuota) console.log('   ⏸ Cola pausada por cuota agotada; se reanudará automáticamente cuando venza nextAttemptAt.');
+  else if (res.stoppedByCost) console.log(`   💰 Presupuesto de coste alcanzado (--max-cost ${MAX_COST}).`);
 }
 
 // ── Ejecutar comandos ───────────────────────────────────────────────
