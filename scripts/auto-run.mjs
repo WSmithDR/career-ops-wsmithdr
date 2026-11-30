@@ -24,7 +24,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { getTrace } from './offer-trace.mjs';
 import { offerHash } from './telegram-bot.mjs';
@@ -33,20 +33,31 @@ const DATA_ROOT = process.env.CAREER_OPS_ROOT || process.cwd();
 const QUEUE_FILE = join(DATA_ROOT, 'data', 'auto-queue.json');
 const STATE_FILE = join(DATA_ROOT, 'data', 'auto-run-state.json');
 
-function loadTelegramEnv() {
-  const f = join(DATA_ROOT, 'config', 'telegram.env');
+function loadEnvFile(relPath) {
+  const f = join(DATA_ROOT, relPath);
   if (!existsSync(f)) return;
   for (const line of readFileSync(f, 'utf-8').split('\n')) {
     const t = line.trim();
     if (!t || t.startsWith('#')) continue;
-    const eq = t.indexOf('=');
+    const raw = t.startsWith('export ') ? t.slice(7).trim() : t;
+    const eq = raw.indexOf('=');
     if (eq <= 0) continue;
-    const key = t.slice(0, eq).trim();
+    const key = raw.slice(0, eq).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || process.env[key]) continue;
-    process.env[key] = t.slice(eq + 1).trim();
+    process.env[key] = raw.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
   }
 }
-loadTelegramEnv();
+loadEnvFile('config/telegram.env');
+loadEnvFile('automation/automation.env');
+loadEnvFile('.env');
+
+// Defaults for unattended runs: real A-G evaluation via free opencode provider.
+// Explicit env vars always win; this keeps no-session automation from silently
+// falling back to skeleton-only evaluation.
+if (process.env.CAREER_OPS_EVAL_LLM === undefined) process.env.CAREER_OPS_EVAL_LLM = '1';
+if (process.env.CAREER_OPS_EVAL_PROVIDER === undefined) process.env.CAREER_OPS_EVAL_PROVIDER = 'opencode';
+if (process.env.CAREER_OPS_EVAL_MAX_COST_USD === undefined) process.env.CAREER_OPS_EVAL_MAX_COST_USD = '0';
+if (process.env.CAREER_OPS_TIMEOUT_MS === undefined) process.env.CAREER_OPS_TIMEOUT_MS = '240000';
 
 const KNOWN_FLAGS = ['--limit', '--scan-only', '--eval-only', '--queue-limit', '--max-cost', '--queue-only', '--help', '-h', '--dry-run'];
 const VALUE_FLAGS = ['--limit', '--queue-limit', '--max-cost'];
@@ -205,7 +216,13 @@ function enqueue(task) {
 
 const REPORTS_DIR = join(DATA_ROOT, 'reports');
 
-function reportExistsForUrl(url) {
+function isSkeletonReportText(text) {
+  return /Automated skeleton/i.test(text)
+    || /\*\*Score:\*\*\s*N\/A\s*[—-]\s*Needs LLM evaluation/i.test(text)
+    || /Needs LLM evaluation; not scored/i.test(text);
+}
+
+function reportExistsForUrl(url, { allowSkeletonReeval = false } = {}) {
   if (!existsSync(REPORTS_DIR)) return false;
   const needle = normalizeUrl(url);
   for (const f of readdirSync(REPORTS_DIR)) {
@@ -213,7 +230,10 @@ function reportExistsForUrl(url) {
     try {
       const text = readFileSync(join(REPORTS_DIR, f), 'utf-8');
       const m = text.match(/\*\*URL:\*\*\s*(\S+)/i);
-      if (m && normalizeUrl(m[1]) === needle) return true;
+      if (m && normalizeUrl(m[1]) === needle) {
+        if (allowSkeletonReeval && isSkeletonReportText(text)) return false;
+        return true;
+      }
     } catch {}
   }
   return false;
@@ -239,7 +259,8 @@ function materializeCmd(task) {
   if (task.action === 'evaluate') {
     const target = task.target || cmd[2];
     if (!target) throw new Error('evaluate task missing target URL');
-    if (reportExistsForUrl(target)) return { skip: true, reason: 'report-exists' };
+    const allowSkeletonReeval = process.env.CAREER_OPS_EVAL_LLM === '1';
+    if (reportExistsForUrl(target, { allowSkeletonReeval })) return { skip: true, reason: 'report-exists' };
     const reserved = reserveReportNum();
     cmd[0] = 'scripts/evaluate-url.mjs';
     cmd[1] = reserved;
@@ -443,8 +464,29 @@ function run(cmd, args = []) {
 
 // ── Main ────────────────────────────────────────────────────────────
 
+function acquireRunLock() {
+  const lockPath = join(DATA_ROOT, 'data', '.auto-run.lock');
+  mkdirSync(join(DATA_ROOT, 'data'), { recursive: true });
+  try {
+    writeFileSync(lockPath, `${process.pid}\n${new Date().toISOString()}\n`, { flag: 'wx' });
+    return () => { try { const cur = readFileSync(lockPath, 'utf8'); if (cur.startsWith(`${process.pid}\n`)) { try { unlinkSync(lockPath); } catch {} } } catch {} };
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try {
+        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+        if (ageMs > 6 * 60 * 60 * 1000) { try { unlinkSync(lockPath); } catch {} return acquireRunLock(); }
+      } catch {}
+      console.log(`⏭️ auto-run ya está en ejecución (lock ${lockPath}); salgo sin solapar.`);
+      process.exit(0);
+    }
+    throw err;
+  }
+}
+
 async function main() {
   mkdirSync(join(DATA_ROOT, 'data'), { recursive: true });
+  const releaseLock = acquireRunLock();
+  try {
 
   // Modo exclusivo de cola: solo se procesa la cola, nunca scan/eval/merge/notify.
   if (QUEUE_ONLY) {
@@ -507,7 +549,8 @@ async function main() {
     for (const url of pendingUrls) {
       if (evaluated >= LIMIT) break;
       const key = `evaluate:${normalizeUrl(url)}`;
-      if (queuedKeys.has(key) || reportExistsForUrl(url)) continue;
+      const allowSkeletonReeval = process.env.CAREER_OPS_EVAL_LLM === '1';
+      if (queuedKeys.has(key) || reportExistsForUrl(url, { allowSkeletonReeval })) continue;
       // Skip low-fit/discarded traced offers from automatic full eval churn
       try {
         const h = offerHash({ company: '', role: '', url });
@@ -607,6 +650,9 @@ async function main() {
   writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
 
   console.log('\n✅ Auto-run completado.');
+  } finally {
+    releaseLock();
+  }
 }
 
 function writeState(state) {

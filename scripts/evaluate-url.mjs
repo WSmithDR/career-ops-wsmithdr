@@ -336,18 +336,33 @@ function blocksPresent(text) {
   return present;
 }
 
+function isSkeletonReport(filePath) {
+  try {
+    const text = readFileSync(filePath, 'utf-8');
+    return /Automated skeleton/i.test(text)
+      || /\*\*Score:\*\*\s*N\/A\s*[—-]\s*Needs LLM evaluation/i.test(text)
+      || /Needs LLM evaluation; not scored/i.test(text);
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const existing = findExistingReport(padded);
   if (existing) {
-    log(`⏭️ Reporte ya existe: ${existing}`);
-    if (JSON_OUT) console.log(JSON.stringify({ ok: true, skipped: true, reportPath: existing }));
-    return;
+    const skeleton = isSkeletonReport(existing);
+    if (!(WITH_LLM && skeleton)) {
+      log(`⏭️ Reporte ya existe: ${existing}`);
+      if (JSON_OUT) console.log(JSON.stringify({ ok: true, skipped: true, reportPath: existing, skeleton }));
+      return;
+    }
+    log(`♻️ Reporte skeleton detectado; se reintentará evaluación LLM: ${existing}`);
   }
 
   const jd = await fetchJD(URL);
   const { company, role } = extractCompanyTitle({ title: jd.title, bodyText: jd.bodyText, url: jd.url || URL });
   const slug = sanitizeSlug(company);
-  const reportPath = join(REPORTS_DIR, `${padded}-${slug}-${today}.md`);
+  const reportPath = existing && isSkeletonReport(existing) ? existing : join(REPORTS_DIR, `${padded}-${slug}-${today}.md`);
   const tsvPath = findExistingTsv(padded) || join(TRACKER_ADDITIONS_DIR, `${padded}-${slug}.tsv`);
 
   let mode = 'heuristic';
@@ -399,6 +414,18 @@ async function main() {
             cwd: DATA_ROOT,
           });
         } catch {}
+        // If we were retrying a skeleton in-place, remove it to avoid infinite requeue.
+        if (existing && isSkeletonReport(existing)) {
+          try { fs.unlinkSync(existing); log(`🧹 Skeleton antiguo eliminado: ${existing}`); } catch {}
+          const oldTsv = findExistingTsv(padded);
+          // only remove TSV if it looks like our skeleton TSV
+          if (oldTsv) {
+            try {
+              const t = fs.readFileSync(oldTsv,'utf8');
+              if (/Needs LLM evaluation; not scored|Automated skeleton/i.test(t)) fs.unlinkSync(oldTsv);
+            } catch {}
+          }
+        }
         log(`✅ Evaluación LLM completada: ${company} — ${role} (reporte gestionado por openrouter-runner)`);
       } catch (err) {
         llm.ok = false;

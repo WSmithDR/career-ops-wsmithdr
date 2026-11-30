@@ -54,7 +54,8 @@ function yamlEscape(s) {
   if (s === null || s === undefined) return '""';
   const str = String(s);
   if (/^[a-z0-9áéíóúüñ]+$/i.test(str)) return str;
-  return '"' + str.replace(/"/g, '\\"') + '"';
+  // YAML double-quoted strings only allow specific escapes; escape backslashes and quotes.
+  return '"' + str.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }
 
 function saveKeywords(cfg) {

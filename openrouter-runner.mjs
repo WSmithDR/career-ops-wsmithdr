@@ -523,6 +523,11 @@ async function callOpencode(systemPrompt, userMessage) {
   if (models.length === 0) throw new Error('No opencode models available');
   const pinned = process.env.CAREER_OPS_MODEL;
   const ordered = pinned ? [pinned, ...models.filter(m => m !== pinned)] : models;
+  // Opencode free models run the full eval prompt locally/through provider CLI;
+  // the 120s OpenRouter default is too tight for ~137k-char prompts. Honor
+  // explicit timeout overrides, otherwise give opencode a higher floor.
+  const hasExplicitTimeout = Boolean(process.env.CAREER_OPS_TIMEOUT_MS || process.env.OPENROUTER_TIMEOUT_MS);
+  const timeoutMs = hasExplicitTimeout ? getModelTimeoutMs() : Math.max(getModelTimeoutMs(), 240000);
   let lastErr;
   for (const model of ordered) {
     process.stdout.write(`[model] ${model} (opencode) ... `);
@@ -531,7 +536,7 @@ async function callOpencode(systemPrompt, userMessage) {
       const out = execFileSyncChild('opencode', ['run', '--model', model, '--format', 'json'], {
         input: prompt,
         encoding: 'utf-8',
-        timeout: getModelTimeoutMs(),
+        timeout: timeoutMs,
         cwd: getCareerOpsRoot(),
         maxBuffer: 10 * 1024 * 1024,
         stdio: ['pipe', 'pipe', 'pipe'],

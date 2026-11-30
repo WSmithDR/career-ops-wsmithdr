@@ -7,7 +7,11 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=/home/wagner/Documents/career-ops-wsmithdr
 Environment=CAREER_OPS_ROOT=/home/wagner/Documents/career-ops-wsmithdr
-ExecStart=/home/wagner/.nvm/versions/node/v24.21.0/bin/node /home/wagner/Documents/career-ops-wsmithdr/scripts/auto-run.mjs
+Environment=CAREER_OPS_EVAL_LLM=1
+Environment=CAREER_OPS_EVAL_PROVIDER=opencode
+Environment=CAREER_OPS_EVAL_MAX_COST_USD=0
+Environment=CAREER_OPS_TIMEOUT_MS=240000
+ExecStart=/usr/bin/flock -n /home/wagner/Documents/career-ops-wsmithdr/data/.auto-run.flock /home/wagner/.nvm/versions/node/v24.21.0/bin/node /home/wagner/Documents/career-ops-wsmithdr/scripts/auto-run.mjs
 StandardOutput=append:/home/wagner/Documents/career-ops-wsmithdr/data/auto-run.log
 StandardError=append:/home/wagner/Documents/career-ops-wsmithdr/data/auto-run-error.log
 
