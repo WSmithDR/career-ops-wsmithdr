@@ -26,7 +26,9 @@ function loadNegativeKeywords() {
   if (!existsSync(KEYWORDS_FILE)) return [];
   try {
     const cfg = loadYaml(readFileSync(KEYWORDS_FILE, 'utf-8'));
-    return (cfg.keywords || []).map(k => k.keyword);
+    return (cfg.keywords || [])
+      .map(k => (k && typeof k === 'object' ? k.keyword : k))
+      .filter(k => typeof k === 'string' && k.length > 0);
   } catch {
     return [];
   }
@@ -34,7 +36,7 @@ function loadNegativeKeywords() {
 
 function isNegative(title, keywords) {
   const lower = title.toLowerCase();
-  return keywords.some(k => lower.includes(k.toLowerCase()));
+  return keywords.some(k => typeof k === 'string' && lower.includes(k.toLowerCase()));
 }
 
 function extractPendingOffers(text) {
